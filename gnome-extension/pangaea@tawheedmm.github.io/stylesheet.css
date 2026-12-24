@@ -1,0 +1,44 @@
+.pangaea-glow {
+  background-color: rgba(98, 160, 234, 0.9);
+  border-radius: 4px;
+  box-shadow: 0 0 18px 6px rgba(98, 160, 234, 0.6);
+}
+.pangaea-label {
+  background-color: rgba(30, 30, 30, 0.85);
+  color: #ffffff;
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-weight: bold;
+  font-size: 11pt;
+}
+.pangaea-flyer {
+  color: rgba(98, 160, 234, 1);
+  font-size: 26pt;
+  font-weight: bold;
+  text-shadow: 0 0 8px rgba(98, 160, 234, 0.8);
+}
+.pangaea-back {
+  background-color: rgba(30, 30, 30, 0.92);
+  color: #ffffff;
+  border: 2px solid rgba(98, 160, 234, 0.9);
+  border-radius: 999px;
+  padding: 14px 26px;
+  font-size: 12pt;
+  font-weight: bold;
+}
+.pangaea-back:hover, .pangaea-back:active {
+  background-color: rgba(53, 132, 228, 0.95);
+}
+.pangaea-glow.pangaea-off {
+  background-color: rgba(154, 153, 150, 0.6);
+  box-shadow: 0 0 12px 4px rgba(154, 153, 150, 0.35);
+}
+.pangaea-label.pangaea-off {
+  color: rgba(255, 255, 255, 0.75);
+  font-weight: normal;
+}
+
+/* Top-bar icon while GNOME does not allow input sharing. */
+.pangaea-blocked {
+  color: #e5a50a;
+}

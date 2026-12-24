@@ -1,0 +1,1475 @@
+#!/usr/bin/python3 -I
+"""pangaea-session: the service half of Pangaea (runs in the user's GNOME session).
+
+Pangaea makes this computer a Bluetooth LE keyboard and trackpad for other computers, tablets and
+phones: push the pointer into a screen edge or corner and the keyboard and trackpad control the
+machine assigned to it.
+
+- Puts up to 8 pointer barriers on the screen's outer edges through the InputCapture portal
+  (xdg-desktop-portal, GNOME 50+): 4 sides (N E S W) and 4 corners (NE SE SW NW). Each hotspot
+  is assigned to one paired machine.
+- When the pointer pushes into a hotspot, the compositor hands keyboard + pointer to us (libei);
+  we turn the events into HID reports and send them over Bluetooth LE (HID over GATT, through
+  BlueZ) to that machine.
+- The escape combination (default Ctrl+Alt+Esc), or shaking the pointer, gives the input back.
+- D-Bus API on the session bus, io.github.tawheedmm.Pangaea /io/github/tawheedmm/Pangaea, for the
+  GNOME Shell extension (visual cues, shortcuts, preferences).
+
+Config: ~/.config/pangaea/config.json (written through SetConfig).
+Copyright (C) 2026 Tawheed Makhdoomi. SPDX-License-Identifier: GPL-3.0-or-later
+"""
+import ctypes, glob, importlib.util, json, math, os, shutil, socket, subprocess, sys, time
+import dbus, dbus.service, dbus.mainloop.glib
+import gi
+gi.require_version("Secret", "1")
+from gi.repository import GLib, Secret
+
+# Per-machine unlock passwords in GNOME Keyring (same schema as the extension's settings).
+# Read only at the moment of use, never kept, never logged.
+UNLOCK_SCHEMA = Secret.Schema.new("io.github.tawheedmm.Pangaea.Unlock", Secret.SchemaFlags.NONE,
+                                  {"host": Secret.SchemaAttributeType.STRING})
+DOUBLE_TAP_S = 0.6
+BTN_MIDDLE = 0x112   # a 3-finger tap with GNOME's default tap button map
+
+HOSTS = os.path.expanduser("~/.config/pangaea/hosts.json")   # machines that used us over BLE: addr -> name
+APP_ID = "io.github.tawheedmm.Pangaea"   # public name; matches the installed .desktop file
+CONF = os.path.expanduser("~/.config/pangaea/config.json")
+SPOTS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+DEFAULT_CONF = {
+    "hotspots": {s: None for s in SPOTS},   # spot -> bluetooth address of the host
+    "escape": ["KEY_LEFTCTRL", "KEY_LEFTALT", "KEY_ESC"],
+    "corner_px": 60,           # length of each corner hotspot along both edges
+    "pointer_speed": 1.0,      # multiplier on top of the display scale (libei motion is in logical px)
+    "mac_modifiers": True,     # Alt -> Command, Windows key -> Option (Mac key positions)
+    "right_ctrl_as_option": False,  # with mac_modifiers: right Ctrl sends Option instead of Control
+    "scroll_px_per_step": 12,  # touchpad smooth scroll: logical px per wheel step
+    "reverse_scroll": False,   # flip scroll direction (both axes) on the other machines
+    "capture_allowed": None,   # the user has allowed input sharing once: ask the portal at login
+    "dwell_ms": 500,           # keep pushing into a hotspot this long before it switches (0 = at once)
+    "dwell_slack_px": 8,       # moving further than this (logical px) along/away from the edge cancels
+    "dwell_gap_ms": 120,       # a pause in pushing longer than this cancels (resting at the edge)
+    "cue_ms": 700,
+    "shake_escape": True,      # shake the pointer left-right to come back (mouse escape)
+}
+
+LOGFILE = os.path.expanduser("~/.cache/pangaea/session.log")
+DEBUG = os.environ.get("PANGAEA_DEBUG") == "1"
+def log(*a):
+    line = " ".join(str(x) for x in a)
+    print("pangaea-session:", line, file=sys.stderr, flush=True)
+    try:
+        os.makedirs(os.path.dirname(LOGFILE), exist_ok=True)
+        with open(LOGFILE, "a") as f: f.write(time.strftime("%F %T ") + line + "\n")
+    except OSError: pass
+
+# ---------------------------------------------------------------- key tables
+EV = {}  # evdev code -> name, only what we need
+def _ev():
+    names = {1: "ESC", 14: "BACKSPACE", 15: "TAB", 28: "ENTER", 29: "LEFTCTRL", 42: "LEFTSHIFT",
+             54: "RIGHTSHIFT", 56: "LEFTALT", 57: "SPACE", 58: "CAPSLOCK", 97: "RIGHTCTRL",
+             100: "RIGHTALT", 125: "LEFTMETA", 126: "RIGHTMETA"}
+    for c, n in names.items(): EV["KEY_" + n] = c
+_ev()
+
+MODS = {29: 0x01, 42: 0x02, 56: 0x04, 125: 0x08, 97: 0x10, 54: 0x20, 100: 0x40, 126: 0x80}
+# Mac key positions on a PC keyboard: Alt (next to space) is Command, the Windows key is Option.
+MODS_MAC = {29: 0x01, 42: 0x02, 56: 0x08, 125: 0x04, 97: 0x10, 54: 0x20, 100: 0x80, 126: 0x40}
+MODS_MAC_RCTRL_OPTION = {**MODS_MAC, 97: 0x40}
+KEYMAP = {}
+def _keymap():
+    rows = [(16, "qwertyuiop"), (30, "asdfghjkl"), (44, "zxcvbnm")]
+    for start, letters in rows:
+        for i, ch in enumerate(letters): KEYMAP[start + i] = 4 + ord(ch) - ord("a")
+    for i in range(9): KEYMAP[2 + i] = 30 + i          # 1..9
+    KEYMAP[11] = 39                                    # 0
+    KEYMAP.update({1: 41, 12: 45, 13: 46, 14: 42, 15: 43, 26: 47, 27: 48, 28: 40, 39: 51, 40: 52,
+                   41: 53, 43: 49, 51: 54, 52: 55, 53: 56, 55: 85, 57: 44, 58: 57, 69: 83, 70: 71,
+                   71: 95, 72: 96, 73: 97, 74: 86, 75: 92, 76: 93, 77: 94, 78: 87, 79: 89, 80: 90,
+                   81: 91, 82: 98, 83: 99, 86: 100, 87: 68, 88: 69, 96: 88, 98: 84, 99: 70,
+                   102: 74, 103: 82, 104: 75, 105: 80, 106: 79, 107: 77, 108: 81, 109: 78,
+                   110: 73, 111: 76, 116: 102, 117: 103, 119: 72, 127: 101})
+    for i in range(10): KEYMAP[59 + i] = 58 + i        # F1..F10
+    for i in range(12): KEYMAP[183 + i] = 104 + i      # F13..F24
+_keymap()
+# US layout: printable ASCII -> (HID usage, shift); used to type unlock passwords
+def _ascii_hid():
+    m = {}
+    for i, ch in enumerate("abcdefghijklmnopqrstuvwxyz"): m[ch] = (4 + i, False); m[ch.upper()] = (4 + i, True)
+    for i, ch in enumerate("1234567890"): m[ch] = (30 + i, False)
+    for i, ch in enumerate("!@#$%^&*()"): m[ch] = (30 + i, True)
+    for ch, u in {" ": 44, "-": 45, "=": 46, "[": 47, "]": 48, "\\": 49, ";": 51, "'": 52, "`": 53,
+                  ",": 54, ".": 55, "/": 56}.items(): m[ch] = (u, False)
+    for ch, u in {"_": 45, "+": 46, "{": 47, "}": 48, "|": 49, ":": 51, '"': 52, "~": 53,
+                  "<": 54, ">": 55, "?": 56}.items(): m[ch] = (u, True)
+    return m
+ASCII_HID = _ascii_hid()
+# Typing the clipboard: line breaks and tabs are keys; typographic characters that come with text
+# copied from web pages and documents become their plain keyboard equivalents.
+TEXT_HID = dict(ASCII_HID, **{"\n": (40, False), "\t": (43, False)})
+PLAIN = {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2010": "-", "\u2011": "-", "\u2013": "-",
+         "\u2014": "-", "\u2212": "-", "\u2026": "...", "\u00a0": " ", "\u202f": " ", "\u2009": " ",
+         "\u200b": "", "\ufeff": "", "\u00ad": "", "\u2028": "\n", "\u2029": "\n"}
+TYPE_MAX = 5000                                        # about 4 minutes at 20 characters a second
+
+def text_keys(text):
+    """(keys, untypable characters) for a text."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = "".join(PLAIN.get(ch, ch) for ch in text)
+    return [TEXT_HID.get(ch) for ch in text], sorted({ch for ch in text if ch not in TEXT_HID})
+CONSUMER = {113: 0xE2, 114: 0xEA, 115: 0xE9, 163: 0xB5, 164: 0xCD, 165: 0xB6, 166: 0xB7,
+            224: 0x70, 225: 0x6F}
+BUTTONS = {0x110: 1, 0x111: 2, 0x112: 4, 0x113: 8, 0x114: 16}
+
+# ---------------------------------------------------------------- libei (receiver)
+EI_EVENT_CONNECT, EI_EVENT_DISCONNECT, EI_EVENT_SEAT_ADDED = 1, 2, 3
+EI_EVENT_DEVICE_ADDED, EI_EVENT_DEVICE_REMOVED, EI_EVENT_DEVICE_PAUSED, EI_EVENT_DEVICE_RESUMED = 5, 6, 7, 8
+EI_EVENT_FRAME, EI_EVENT_START_EMULATING, EI_EVENT_STOP_EMULATING = 100, 200, 201
+EI_EVENT_POINTER_MOTION, EI_EVENT_BUTTON = 300, 500
+EI_EVENT_SCROLL_DELTA, EI_EVENT_SCROLL_STOP, EI_EVENT_SCROLL_CANCEL, EI_EVENT_SCROLL_DISCRETE = 600, 601, 602, 603
+EI_EVENT_KEYBOARD_KEY = 700
+CAP_POINTER, CAP_KEYBOARD, CAP_SCROLL, CAP_BUTTON = 1, 4, 16, 32
+
+class Ei:
+    def __init__(self):
+        L = ctypes.CDLL("libei.so.1")
+        vp, c = ctypes.c_void_p, ctypes
+        for name, res, args in [
+            ("ei_new_receiver", vp, [vp]), ("ei_configure_name", None, [vp, c.c_char_p]),
+            ("ei_setup_backend_fd", c.c_int, [vp, c.c_int]), ("ei_get_fd", c.c_int, [vp]),
+            ("ei_dispatch", None, [vp]), ("ei_get_event", vp, [vp]), ("ei_unref", vp, [vp]),
+            ("ei_event_get_type", c.c_int, [vp]), ("ei_event_unref", vp, [vp]),
+            ("ei_event_get_seat", vp, [vp]),
+            ("ei_event_pointer_get_dx", c.c_double, [vp]), ("ei_event_pointer_get_dy", c.c_double, [vp]),
+            ("ei_event_button_get_button", c.c_uint32, [vp]),
+            ("ei_event_button_get_is_press", c.c_bool, [vp]),
+            ("ei_event_scroll_get_dx", c.c_double, [vp]), ("ei_event_scroll_get_dy", c.c_double, [vp]),
+            ("ei_event_scroll_get_discrete_dx", c.c_int32, [vp]),
+            ("ei_event_scroll_get_discrete_dy", c.c_int32, [vp]),
+            ("ei_event_keyboard_get_key", c.c_uint32, [vp]),
+            ("ei_event_keyboard_get_key_is_press", c.c_bool, [vp])]:
+            f = getattr(L, name); f.restype = res; f.argtypes = args; setattr(self, name[3:], f)
+        self.bind = L.ei_seat_bind_capabilities   # variadic, NULL-terminated
+        self.bind.restype = None
+        self.ctx, self.src = None, 0
+
+    def start(self, fd, handler):
+        self.stop()   # never two contexts: the old one's fd would never be read again
+        self.ctx = self.new_receiver(None)
+        self.configure_name(self.ctx, b"pangaea")
+        rc = self.setup_backend_fd(self.ctx, fd)
+        if rc != 0: raise OSError(-rc, "ei_setup_backend_fd")
+        self.handler = handler
+        self.src = GLib.io_add_watch(self.get_fd(self.ctx), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._ready)
+
+    def stop(self):
+        """Drop the context (after EIS went away). Safe to call from inside an event handler."""
+        if self.src: GLib.source_remove(self.src); self.src = 0
+        if self.ctx: self.unref(self.ctx); self.ctx = None
+
+    def _ready(self, *_):
+        if not self.ctx: return False
+        ctx = self.ctx
+        self.dispatch(ctx)
+        while self.ctx is ctx:
+            e = self.get_event(ctx)
+            if not e: break
+            try: self.handler(e, self.event_get_type(e))
+            finally: self.event_unref(e)
+        return self.ctx is ctx
+
+
+# ---------------------------------------------------------------- Bluetooth LE HID (HID over GATT)
+# The transport: this machine as a BLE keyboard + mouse, through BlueZ's GATT and advertising APIs,
+# run by the session user (no root, BlueZ's input plugin untouched; docs/bluez-hid-conflict.md).
+# Per-host routing: BlueZ calls AcquireNotify once per subscribing host for each input report and
+# hands us a socket; bytes written to it are notified to that host only.
+BLUEZ = "org.bluez"
+GATT_SVC, GATT_CHRC, GATT_DESC = "org.bluez.GattService1", "org.bluez.GattCharacteristic1", "org.bluez.GattDescriptor1"
+DBUS_OM, DBUS_PROPS = "org.freedesktop.DBus.ObjectManager", "org.freedesktop.DBus.Properties"
+GATT_APP, ADV_PATH = "/io/github/tawheedmm/Pangaea/hog", "/io/github/tawheedmm/Pangaea/adv0"
+# 1 keyboard (+ LED output), 2 mouse (5 buttons, 16-bit X/Y, wheel, AC Pan), 3 consumer control
+REPORT_MAP = bytes.fromhex(
+    "05010906a101850105071"
+    "9e029e7150025017501950881029501750881019505750105081901290591029501750391019506"
+    "7508150026ff00050719002aff008100c0"
+    "05010902a10185020901a1000509190129051500250195057501810295017503810105010930"
+    "0931160180""26ff7f75109502810609381581257f750895018106050c0a380215812"
+    "57f750895018106c0c0"
+    "050c0901a1018503150026ff0319002aff03751095018100c0")
+REPORT_LEN = {1: 8, 2: 7, 3: 2}
+
+def uuid16(n): return f"0000{n:04x}-0000-1000-8000-00805f9b34fb"
+def ay(b): return dbus.Array([dbus.Byte(x) for x in b], signature="y")
+def path_addr(path): return str(path).rsplit("dev_", 1)[-1].replace("_", ":")
+
+class GattDesc(dbus.service.Object):
+    def __init__(self, bus, path, uuid, flags, value, chrc):
+        super().__init__(bus, path); self.path, self.uuid, self.flags, self.value, self.chrc = path, uuid, flags, value, chrc
+    def props(self):
+        return {GATT_DESC: {"Characteristic": dbus.ObjectPath(self.chrc.path), "UUID": self.uuid,
+                            "Flags": dbus.Array(self.flags, signature="s")}}
+    @dbus.service.method(GATT_DESC, in_signature="a{sv}", out_signature="ay")
+    def ReadValue(self, opts): return ay(self.value)
+
+class GattChrc(dbus.service.Object):
+    def __init__(self, bus, path, uuid, flags, value, svc, report_id=None, on_write=None):
+        super().__init__(bus, path)
+        self.path, self.uuid, self.flags, self.value, self.svc = path, uuid, flags, value, svc
+        self.report_id, self.on_write, self.descs = report_id, on_write, []
+        self.notify_fds = {}               # device path -> our end of the AcquireNotify socket
+        self.on_change = None              # (device path, subscribed)
+    def props(self):
+        p = {"Service": dbus.ObjectPath(self.svc.path), "UUID": self.uuid,
+             "Flags": dbus.Array(self.flags, signature="s"),
+             "Descriptors": dbus.Array([dbus.ObjectPath(d.path) for d in self.descs], signature="o")}
+        if "notify" in self.flags: p["NotifyAcquired"] = dbus.Boolean(False)
+        return {GATT_CHRC: p}
+    @dbus.service.method(GATT_CHRC, in_signature="a{sv}", out_signature="ay")
+    def ReadValue(self, opts): return ay(self.value)
+    @dbus.service.method(GATT_CHRC, in_signature="aya{sv}", out_signature="")
+    def WriteValue(self, value, opts):
+        if self.on_write: self.on_write(bytes(value), opts)
+    @dbus.service.method(GATT_CHRC, in_signature="a{sv}", out_signature="hq")
+    def AcquireNotify(self, opts):
+        dev = str(opts.get("device", "")); mtu = int(opts.get("mtu", 23))
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        old = self.notify_fds.pop(dev, None)
+        if old: old.close()
+        self.notify_fds[dev] = ours
+        if self.on_change: self.on_change(dev, True)
+        def hup(fd, cond, dev=dev, s=ours):
+            if self.notify_fds.get(dev) is s:
+                del self.notify_fds[dev]
+                if self.on_change: self.on_change(dev, False)
+            s.close(); return False
+        GLib.io_add_watch(ours.fileno(), GLib.IO_HUP | GLib.IO_ERR, hup)
+        fd = dbus.types.UnixFd(theirs.fileno()); theirs.close()
+        return fd, dbus.UInt16(mtu)
+    @dbus.service.method(GATT_CHRC, in_signature="", out_signature="")
+    def StartNotify(self): pass
+    @dbus.service.method(GATT_CHRC, in_signature="", out_signature="")
+    def StopNotify(self): pass
+    def send(self, dev, data):
+        s = self.notify_fds.get(dev)
+        if not s: return False
+        # Never wait for BlueZ: a full queue means the link is not draining (see _report).
+        try: s.send(data, socket.MSG_DONTWAIT); return True
+        except BlockingIOError: raise
+        except OSError: return False
+
+class GattSvc(dbus.service.Object):
+    def __init__(self, bus, path, uuid):
+        super().__init__(bus, path); self.path, self.uuid, self.chrcs = path, uuid, []
+    def props(self):
+        return {GATT_SVC: {"UUID": self.uuid, "Primary": True,
+                           "Characteristics": dbus.Array([dbus.ObjectPath(c.path) for c in self.chrcs], signature="o")}}
+
+class GattApp(dbus.service.Object):
+    """Device Information, Battery and the HID service (HOGP 1.0)."""
+    def __init__(self, bus):
+        super().__init__(bus, GATT_APP); self.svcs, self.reports = [], {}
+        def svc(uuid):
+            s = GattSvc(bus, f"{GATT_APP}/svc{len(self.svcs)}", uuid16(uuid)); self.svcs.append(s); return s
+        def chrc(s, uuid, flags, value=b"", **kw):
+            c = GattChrc(bus, f"{s.path}/c{len(s.chrcs)}", uuid16(uuid), flags, value, s, **kw); s.chrcs.append(c); return c
+        def desc(c, uuid, flags, value):
+            d = GattDesc(bus, f"{c.path}/d{len(c.descs)}", uuid16(uuid), flags, value, c); c.descs.append(d)
+        dis = svc(0x180A)
+        chrc(dis, 0x2A29, ["read"], b"Pangaea")
+        chrc(dis, 0x2A50, ["read"], bytes([0x02, 0x6b, 0x1d, 0x46, 0x02, 0x01, 0x00]))   # PnP ID (USB, 1d6b:0246)
+        bas = svc(0x180F)
+        chrc(bas, 0x2A19, ["read", "notify"], bytes([100]))
+        hid = svc(0x1812)
+        chrc(hid, 0x2A4A, ["read"], bytes([0x11, 0x01, 0x00, 0x02]))           # HID 1.11, normally connectable
+        chrc(hid, 0x2A4B, ["encrypt-read"], REPORT_MAP)                        # HOGP needs an encrypted link
+        chrc(hid, 0x2A4E, ["read", "write-without-response"], bytes([0x01]))   # Protocol Mode: report
+        chrc(hid, 0x2A4C, ["write-without-response"], b"\x00")                 # HID Control Point
+        for rid in (1, 2, 3):
+            c = chrc(hid, 0x2A4D, ["encrypt-read", "notify"], bytes(REPORT_LEN[rid]), report_id=rid)
+            desc(c, 0x2908, ["read"], bytes([rid, 0x01]))                      # Report Reference: input
+            self.reports[rid] = c
+        led = chrc(hid, 0x2A4D, ["encrypt-read", "encrypt-write", "write-without-response"], b"\x00", report_id=1)
+        desc(led, 0x2908, ["read"], bytes([1, 0x02]))                          # output report 1 (LEDs)
+    @dbus.service.method(DBUS_OM, out_signature="a{oa{sa{sv}}}")
+    def GetManagedObjects(self):
+        out = {}
+        for s in self.svcs:
+            out[dbus.ObjectPath(s.path)] = s.props()
+            for c in s.chrcs:
+                out[dbus.ObjectPath(c.path)] = c.props()
+                for d in c.descs: out[dbus.ObjectPath(d.path)] = d.props()
+        return out
+
+class Advert(dbus.service.Object):
+    def __init__(self, bus, name):
+        super().__init__(bus, ADV_PATH); self.name = name
+    @dbus.service.method(DBUS_PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, iface):
+        return {"Type": "peripheral", "ServiceUUIDs": dbus.Array([uuid16(0x1812)], signature="s"),
+                "Appearance": dbus.UInt16(0x03C0), "LocalName": self.name,
+                "Discoverable": dbus.Boolean(True)}
+    @dbus.service.method("org.bluez.LEAdvertisement1", in_signature="", out_signature="")
+    def Release(self): pass
+
+class PairAgent(dbus.service.Object):
+    """BlueZ pairing agent, registered as the default agent only while a pairing window is open
+    (GNOME registers one only while its Bluetooth panel is open). Accepts the pairing the user
+    asked for and shows the code so it can be compared with the one on the other machine."""
+    PATH = "/io/github/tawheedmm/Pangaea/agent"
+    def __init__(self, bus, ble):
+        super().__init__(bus, self.PATH); self.ble = ble
+    def _ok(self, dev):
+        if not self.ble.pair_timer:
+            raise dbus.DBusException("org.bluez.Error.Rejected", "no pairing window open")
+    def _show(self, dev, text):
+        log(f"pairing {self.ble.name(path_addr(dev))}: {text}")
+        notify("Pangaea", f"Pairing with {self.ble.name(path_addr(dev))}. {text}")
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Release(self): pass
+    @dbus.service.method("org.bluez.Agent1", in_signature="ou", out_signature="")
+    def RequestConfirmation(self, dev, passkey):
+        self._ok(dev); self._show(dev, f"Code {int(passkey):06d}: check that the other machine shows the same code.")
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="")
+    def RequestAuthorization(self, dev): self._ok(dev); self._show(dev, "Accepted.")
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+    def AuthorizeService(self, dev, uuid):
+        """Pangaea's hosts use this machine as a keyboard and trackpad only: refuse other services
+        (Macs also open audio, which costs radio time). Other devices are not affected."""
+        try: known = json.load(open(HOSTS))
+        except (OSError, ValueError): known = {}
+        if path_addr(dev) in known and str(uuid).lower() != uuid16(0x1124):
+            log(f"refusing service {uuid} from Pangaea host {path_addr(dev)}")
+            raise dbus.DBusException("org.bluez.Error.Rejected", "Pangaea hosts get HID only")
+    @dbus.service.method("org.bluez.Agent1", in_signature="ouq", out_signature="")
+    def DisplayPasskey(self, dev, passkey, entered): self._show(dev, f"Type {int(passkey):06d} on the other machine.")
+    @dbus.service.method("org.bluez.Agent1", in_signature="os", out_signature="")
+    def DisplayPinCode(self, dev, pin): self._show(dev, f"PIN {pin}.")
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="s")
+    def RequestPinCode(self, dev): self._ok(dev); return "0000"
+    @dbus.service.method("org.bluez.Agent1", in_signature="o", out_signature="u")
+    def RequestPasskey(self, dev): self._ok(dev); return dbus.UInt32(0)
+    @dbus.service.method("org.bluez.Agent1", in_signature="", out_signature="")
+    def Cancel(self): pass
+
+def notify(title, body):
+    """Desktop notification (works without the extension)."""
+    try:
+        n = dbus.Interface(dbus.SessionBus().get_object("org.freedesktop.Notifications",
+                           "/org/freedesktop/Notifications"), "org.freedesktop.Notifications")
+        n.Notify("Pangaea", dbus.UInt32(0), "io.github.tawheedmm.Pangaea", title, body,
+                 dbus.Array([], signature="s"), {"urgency": dbus.Byte(2)}, dbus.Int32(-1))
+    except dbus.DBusException as e: log(f"notification: {e}")
+
+class Ble:
+    """Registers the HID service + advertisement on the first adapter, again whenever bluetoothd
+    restarts, and reports hosts subscribing (connected) and dropping (disconnected)."""
+    def __init__(self, bus, on_host):
+        self.bus, self.on_host = bus, on_host
+        self.app = GattApp(bus)
+        self.app.reports[1].on_change = self._sub_change
+        self.adv = Advert(bus, socket.gethostname())
+        self.adapter, self.pair_timer = None, 0
+        self.agent = PairAgent(bus, self)
+        self.refreshing = False              # re-registering the service: ignore drops meanwhile
+        self.on_stale = None                 # session callback: a known host is linked but silent
+        self._stale_checks = {}
+        bus.add_signal_receiver(self._dev_changed, "PropertiesChanged", DBUS_PROPS, BLUEZ,
+                                path_keyword="path")
+        bus.add_signal_receiver(self._owner_changed, "NameOwnerChanged", "org.freedesktop.DBus",
+                                arg0=BLUEZ)
+
+    def _sub_change(self, dev, up):
+        if not up and self.refreshing: return   # the host comes back as soon as it re-subscribes
+        self.on_host(path_addr(dev), up)
+
+    # Workaround (real fix: BlueZ should keep the notification subscriptions (CCC) of bonded
+    # hosts for services registered by applications, as the spec requires; today it keeps only
+    # Service Changed's). A bonded Mac that reconnects assumes it is still subscribed, so it is
+    # linked but silent. Re-registering the service makes BlueZ send Service Changed; the Mac
+    # rediscovers and subscribes again (AcquireNotify).
+    def _dev_changed(self, iface, changed, invalidated, path=None):
+        if iface != "org.bluez.Device1" or not self.adapter or not str(path).startswith(self.adapter + "/"):
+            return
+        if not changed.get("Connected"): return
+        addr = path_addr(path)
+        try: known = json.load(open(HOSTS))
+        except (OSError, ValueError): known = {}
+        if addr not in known: return
+        old = self._stale_checks.pop(addr, None)
+        if old: GLib.source_remove(old)
+        def check():
+            self._stale_checks.pop(addr, None)
+            if addr not in self.hosts():
+                log(f"{known[addr]} is linked but not subscribed (BlueZ forgot its subscription)")
+                if self.on_stale: self.on_stale(addr)
+            return False
+        self._stale_checks[addr] = GLib.timeout_add_seconds(4, check)
+
+    def refresh(self):
+        """Re-register the GATT application so BlueZ sends Service Changed to bonded hosts."""
+        if not self.adapter or self.refreshing: return
+        self.refreshing = True
+        before = set(self.hosts())
+        gm = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter), "org.bluez.GattManager1")
+        def again():
+            gm.RegisterApplication(GATT_APP, {}, reply_handler=lambda: log("service re-registered"),
+                                   error_handler=lambda e: log(f"re-register: {e}"))
+            def settle():   # anyone who had not come back after 6 s really is gone
+                self.refreshing = False
+                for a in before - set(self.hosts()): self.on_host(a, False)
+                return False
+            GLib.timeout_add_seconds(6, settle); return False
+        try: gm.UnregisterApplication(GATT_APP)
+        except dbus.DBusException as e: log(f"unregister: {e}")
+        GLib.timeout_add(500, again)
+
+    def start(self):
+        """Register with BlueZ. Separate from __init__: a host that is still linked calls
+        AcquireNotify the moment the service appears, so the owner must already hold this object."""
+        self._register()
+
+    def _owner_changed(self, name, old, new):
+        if not new:
+            log("bluetoothd went away")
+            for d in list(self.app.reports[1].notify_fds): self.on_host(path_addr(d), False)
+            for c in self.app.reports.values(): c.notify_fds.clear()
+            self.adapter = None
+        else:
+            GLib.timeout_add_seconds(2, lambda: (self._register(), False)[1])
+
+    def _register(self):
+        try:
+            om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), DBUS_OM).GetManagedObjects()
+            self.adapter = next((p for p, i in sorted(om.items()) if "org.bluez.GattManager1" in i), None)
+        except dbus.DBusException as e:
+            log(f"BlueZ not available ({e.get_dbus_name()})"); return
+        if not self.adapter: log("no Bluetooth LE adapter"); return
+        ad = self.bus.get_object(BLUEZ, self.adapter)
+        dbus.Interface(ad, "org.bluez.GattManager1").RegisterApplication(
+            GATT_APP, {}, reply_handler=lambda: log(f"BLE HID service registered on {self.adapter}"),
+            error_handler=lambda e: log(f"RegisterApplication: {e}"))
+        self._advertise()
+
+    def _advertise(self, attempt=0):
+        """Register the advertisement once and keep it: this controller (and others) cannot add a
+        connectable advertisement while it is connected as a peripheral, but keeps an existing one
+        running across connections. If hosts are still linked from before (service restart), drop
+        those links once (nothing is captured at startup; they reconnect in seconds) and retry."""
+        if not self.adapter: return
+        am = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter), "org.bluez.LEAdvertisingManager1")
+        def ok(): log("advertising")
+        def failed(e):
+            if attempt >= 2: log(f"RegisterAdvertisement: {e}; new connections need a restart"); return
+            dropped = self._drop_le_links()
+            log(f"RegisterAdvertisement failed ({e.get_dbus_message()}); dropped {dropped} link(s), retrying")
+            GLib.timeout_add(1500, lambda: (self._advertise(attempt + 1), False)[1])
+        am.RegisterAdvertisement(ADV_PATH, {}, reply_handler=ok, error_handler=failed)
+
+    def _drop_le_links(self):
+        n = 0
+        try:
+            om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), DBUS_OM).GetManagedObjects()
+            for p, ifs in om.items():
+                d = ifs.get("org.bluez.Device1")
+                if d and d.get("Connected") and str(p).startswith(self.adapter + "/") \
+                        and d.get("AddressType") in ("public", "random") and d.get("Bonded"):
+                    try: known = json.load(open(HOSTS))
+                    except (OSError, ValueError): known = {}
+                    if path_addr(p) in known:
+                        dbus.Interface(self.bus.get_object(BLUEZ, p), "org.bluez.Device1").Disconnect(
+                            reply_handler=lambda: None, error_handler=lambda e: None); n += 1
+        except dbus.DBusException as e: log(f"dropping links: {e}")
+        return n
+
+    def pair(self, seconds):
+        """Accept new pairings for a while: adapter pairable, and our agent as the default agent
+        (it confirms only during this window). The advertisement always says "discoverable" (it
+        can't be changed while connected, see _advertise)."""
+        am = dbus.Interface(self.bus.get_object(BLUEZ, "/org/bluez"), "org.bluez.AgentManager1")
+        try:
+            try: am.RegisterAgent(PairAgent.PATH, "DisplayYesNo")
+            except dbus.DBusException as e:
+                if "AlreadyExists" not in e.get_dbus_name(): raise
+            am.RequestDefaultAgent(PairAgent.PATH)
+            props = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter), DBUS_PROPS)
+            props.Set("org.bluez.Adapter1", "PairableTimeout", dbus.UInt32(int(seconds)))
+            props.Set("org.bluez.Adapter1", "Pairable", dbus.Boolean(True))
+        except dbus.DBusException as e: log(f"pairing setup: {e}")
+        if self.pair_timer: GLib.source_remove(self.pair_timer)
+        def end():
+            self.pair_timer = 0
+            try: am.UnregisterAgent(PairAgent.PATH)
+            except dbus.DBusException: pass
+            log("pairing window closed"); return False
+        self.pair_timer = GLib.timeout_add_seconds(int(seconds), end)
+        log(f"pairing open for {seconds} s")
+
+    def dev(self, addr): return f"{self.adapter}/dev_{addr.upper().replace(':', '_')}"
+
+    def send(self, addr, report):
+        c = self.app.reports.get(report[0])
+        return bool(c and self.adapter and c.send(self.dev(addr), report[1:]))
+
+    def hosts(self):
+        return sorted({path_addr(d) for d in self.app.reports[1].notify_fds})
+
+    def name(self, addr):
+        try:
+            props = dbus.Interface(self.bus.get_object(BLUEZ, self.dev(addr)), DBUS_PROPS)
+            return str(props.Get("org.bluez.Device1", "Alias"))
+        except dbus.DBusException: return addr
+
+# ---------------------------------------------------------------- the daemon
+# ---------------------------------------------------------------- transports
+# A transport carries HID reports to machines. Bluetooth LE (below) is built in. Others are optional
+# plugins: Python files in ~/.local/lib/pangaea/transports/ (or $PANGAEA_TRANSPORTS) that define
+# make(session) -> transport object, or None when the transport is not available. A transport has:
+#   name                      short id ("le"), shown in host lists
+#   connected                 set of addresses of machines connected now
+#   start()                   begin; report machines with session.host_event(addr, up, self)
+#   send(addr, report)        hand one report on; raise BlockingIOError when it cannot take it now
+#                             (Pangaea then gives the input back), OSError when it is gone
+#   reaches(addr)             True if a capture to addr can be served (connected, or it connects)
+#   connect(addr)             called when a capture to addr starts (no-op when machines connect to us)
+#   resync()                  re-read machine states after Pangaea's capture session was recreated
+#   hosts()                   list of {"addr", "name", "connected"} known to it
+#   pair(seconds)             make this computer pairable for that long
+#   keyd(mode) -> bool        switch keyd to "raw" or "reset" when Pangaea cannot (False: not done)
+class LeTransport:
+    """Bluetooth LE: this computer as a BLE keyboard + trackpad (HID over GATT through BlueZ)."""
+    name = "le"
+    def __init__(self, session, bus_system):
+        self.s, self.connected = session, set()
+        self.ble = Ble(bus_system, self._host)
+        self.ble.on_stale = self._stale
+        self._refresh_pending = False
+
+    def start(self): self.ble.start()
+    def send(self, addr, report): self.ble.send(addr, report)
+    def reaches(self, addr): return addr in self.connected
+    def connect(self, addr): pass              # LE machines connect to us
+    def resync(self): pass
+    def pair(self, seconds): self.ble.pair(int(seconds))
+    def keyd(self, mode): return False
+    def name_of(self, addr): return self.ble.name(addr)
+
+    def hosts(self):
+        try:
+            with open(HOSTS) as f: known = json.load(f)
+        except (OSError, ValueError): known = {}
+        return [{"addr": a, "name": n, "connected": a in self.connected} for a, n in known.items()]
+
+    def _stale(self, addr):
+        # DISABLED 2026-12-05: re-registering gives the service new attribute handles, and macOS
+        # then kept the old HID device as well: every keystroke arrived twice. Needs a way to
+        # re-subscribe a host without changing handles. PANGAEA_BLE_REFRESH=1 turns it back on.
+        if os.environ.get("PANGAEA_BLE_REFRESH") != "1":
+            log(f"{addr} needs to re-subscribe; automatic refresh is off (see README)"); return
+        # re-registering drops every host's subscription for a moment: never during a switch
+        if self.s.active or self.s.arming: self._refresh_pending = True; return
+        self.ble.refresh()
+
+    def after_capture(self):
+        if self._refresh_pending:
+            self._refresh_pending = False
+            GLib.timeout_add(300, lambda: (self.ble.refresh(), False)[1])
+
+    def _host(self, addr, up):
+        try: self._host_change(addr, up)
+        except Exception as e:   # never let BlueZ's AcquireNotify fail because of our bookkeeping
+            log(f"host {addr} {'up' if up else 'down'}: {e!r}")
+
+    def _host_change(self, addr, up):
+        if up:
+            name = self.ble.name(addr)
+            try:
+                with open(HOSTS) as f: known = json.load(f)
+            except (OSError, ValueError): known = {}
+            if known.get(addr) != name:
+                known[addr] = name
+                os.makedirs(os.path.dirname(HOSTS), exist_ok=True)
+                with open(HOSTS + ".new", "w") as f: json.dump(known, f, indent=1)
+                os.replace(HOSTS + ".new", HOSTS)
+            log(f"{name} ({addr}) connected over Bluetooth LE")
+        else: log(f"{addr} disconnected (Bluetooth LE)")
+        self.s.host_event(addr, up, self)
+
+def load_transport_plugins(session):
+    d = os.environ.get("PANGAEA_TRANSPORTS") or os.path.expanduser("~/.local/lib/pangaea/transports")
+    out = []
+    for path in sorted(glob.glob(os.path.join(d, "*.py"))):
+        try:
+            spec = importlib.util.spec_from_file_location("pangaea_transport_" + os.path.basename(path)[:-3], path)
+            mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+            t = mod.make(session)
+            if t is not None: out.append(t); log(f"transport plugin {t.name} from {path}")
+        except Exception as e: log(f"transport plugin {path} failed: {e!r}")
+    return out
+
+class Session(dbus.service.Object):
+    IFACE = "io.github.tawheedmm.Pangaea.Session"
+
+    def __init__(self, bus):
+        super().__init__(dbus.service.BusName(APP_ID, bus), "/io/github/tawheedmm/Pangaea")
+        self.bus, self.conf = bus, self._load()
+        self._register_app_id()
+        self.portal = bus.get_object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
+        self.ic = dbus.Interface(self.portal, "org.freedesktop.portal.InputCapture")
+        self.session_handle, self.zones, self.zone_set = None, [], 0
+        self.barriers = {}                   # barrier id -> spot
+        self.spot_points = {}                # spot -> (x, y) where the pointer returns
+        self.active = None                   # (spot, addr, activation_id) while captured
+        self._stall_pending = False          # a release for a machine not taking input is queued
+        self.arming = None                   # dict while the pointer dwells at a hotspot
+        self.no_dwell_until = 0.0            # shortcut switches skip the dwell
+        self.pressed, self.mods, self.buttons, self.held = [], 0, 0, set()
+        self.acc = [0.0, 0.0, 0.0, 0.0]      # fractional x, y, scroll y, scroll x
+        self.ei = Ei()
+        self.connected = set()               # host addresses with a live HID connection (any transport)
+        self.transports = []                 # LeTransport first, then plugins
+        self.last_release = None             # {"why", "host"} of the last release, for the extension
+        self.keyd = None                     # None = unknown, False = not installed/running
+        self.display_scale = 1.0
+        self._watch_display_scale()
+        self.bus_system = dbus.SystemBus()
+        bus.add_signal_receiver(self._on_activated, "Activated", "org.freedesktop.portal.InputCapture")
+        bus.add_signal_receiver(self._on_deactivated, "Deactivated", "org.freedesktop.portal.InputCapture")
+        bus.add_signal_receiver(self._on_disabled, "Disabled", "org.freedesktop.portal.InputCapture")
+        bus.add_signal_receiver(self._on_zones_changed, "ZonesChanged", "org.freedesktop.portal.InputCapture")
+        self._token = 0
+        self.access = "not-requested"        # not-requested | asking | allowed | denied | error
+        allowed = self.conf.get("capture_allowed")
+        if allowed is None:                  # configs from before the Allow button: set up already?
+            allowed = any(self.conf["hotspots"].values())
+        if allowed: self._create_session()
+        else: log("input sharing not allowed yet: waiting for Allow in the settings or menu")
+        # Last: once BlueZ knows our GATT objects it calls into them. If anything above failed
+        # (portal not up yet at login: the caller retries), no half-built session may own them.
+        self.le = LeTransport(self, self.bus_system)
+        self.transports = [self.le] + load_transport_plugins(self)
+        for t in self.transports: t.start()
+
+    def _register_app_id(self):
+        """Tell xdg-desktop-portal (1.19+) who we are, so its permission dialog names Pangaea.
+        A host (non-Flatpak) service otherwise gets its app id guessed from the systemd cgroup,
+        which for a plain user unit gives nothing useful. Must be the first portal call on this
+        connection."""
+        try:
+            self.bus.call_blocking("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                   "org.freedesktop.host.portal.Registry", "Register", "sa{sv}",
+                                   (APP_ID, dbus.Dictionary({}, signature="sv")))
+            log(f"registered with the portal as {APP_ID}")
+        except dbus.DBusException as e:
+            log(f"portal app id registration failed ({e.get_dbus_name()}: {e}); dialogs may name another app")
+
+    # --- config
+    def _load(self):
+        conf = json.loads(json.dumps(DEFAULT_CONF))
+        self._legacy_scale = None
+        try:
+            with open(CONF) as f: user = json.load(f)
+            # before 2026-12-05 "pointer_scale" was the display scale and speed in one number
+            if "pointer_scale" in user and "pointer_speed" not in user:
+                self._legacy_scale = float(user["pointer_scale"])
+            user.pop("pointer_scale", None)
+            conf.update({k: v for k, v in user.items() if k != "hotspots"})
+            conf["hotspots"].update(user.get("hotspots", {}))
+        except (OSError, ValueError): pass
+        return conf
+
+    def _save(self):
+        os.makedirs(os.path.dirname(CONF), exist_ok=True)
+        with open(CONF + ".new", "w") as f: json.dump(self.conf, f, indent=1)
+        os.replace(CONF + ".new", CONF)
+
+    # --- display scale: libei reports motion in logical pixels; hosts expect device counts, so
+    # multiply by the scale of the primary monitor (2.0 on a 200 % panel) and the user's speed.
+    def _watch_display_scale(self):
+        self.bus.add_signal_receiver(lambda *a: self._read_display_scale(), "MonitorsChanged",
+                                     "org.gnome.Mutter.DisplayConfig")
+        self._read_display_scale()
+
+    def _read_display_scale(self):
+        try:
+            dc = self.bus.get_object("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+                                     introspect=False)
+            state = dbus.Interface(dc, "org.gnome.Mutter.DisplayConfig").GetCurrentState()
+            logical = state[2]                        # (x, y, scale, transform, primary, monitors, props)
+            prim = next((l for l in logical if l[4]), logical[0] if logical else None)
+            if prim is not None: self.display_scale = float(prim[2])
+        except (dbus.DBusException, IndexError, TypeError) as e:
+            log(f"display scale unknown ({e}); using {self.display_scale}")
+        if self._legacy_scale:
+            self.conf["pointer_speed"] = round(self._legacy_scale / self.display_scale, 2)
+            self._legacy_scale = None; self._save()
+        log(f"display scale {self.display_scale}, pointer speed {self.conf['pointer_speed']}")
+
+    # --- keyd (optional): while another host has the keyboard keyd must pass keys through,
+    # or its remaps (e.g. Alt -> Ctrl) reach the host. Machines without keyd skip all of this.
+    def _keyd(self, mode):
+        """keyd bind passthrough (raw) or reset. Runs keyd as this user: needs membership in group
+        keyd (install.sh adds it); a transport plugin may do it instead."""
+        if self.keyd is False: return
+        exe = shutil.which("keyd") or shutil.which("keyd.rvaiya")
+        if not exe or not any(os.path.exists(p) for p in ("/run/keyd.socket", "/var/run/keyd.socket")):
+            self.keyd = False; log("keyd not installed or not running: no passthrough needed"); return
+        args = ["reset"] if mode != "raw" else [
+            f"{k} = {k}" for k in ("leftalt", "rightalt", "leftmeta", "rightmeta",
+                                     "leftcontrol", "rightcontrol", "capslock")]
+        try:
+            r = subprocess.run([exe, "bind", *args], stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, timeout=3)
+            if r.returncode == 0: self.keyd = True; return
+            out = (r.stdout + r.stderr).strip()[-160:]
+        except (OSError, subprocess.TimeoutExpired) as e: out = str(e)
+        if any(t.keyd(mode) for t in self.transports): return
+        if not getattr(self, "_keyd_warned", False):
+            self._keyd_warned = True
+            log(f"keyd {mode} failed ({out}); add this user to group keyd (install.sh) and log in again")
+
+    def _barriers_for_hosts(self):
+        """Hotspots exist only for connected machines: pushing towards one that is off or out of
+        range is just a screen edge. Changing barriers disables the capture session for a moment,
+        so never while another machine has the input or a dwell is running: do it afterwards."""
+        if self.active or self.arming: self._barriers_dirty = True; return
+        self._barriers_dirty = False
+        if self.session_handle and self.zones: self._set_barriers()
+        else: self.StateChanged(self._state())
+
+    def _transport(self, addr):
+        """The transport serving addr: one it is connected on, else one that can connect to it."""
+        return (next((t for t in self.transports if addr in t.connected), None)
+                or next((t for t in self.transports if t.reaches(addr)), None))
+
+    def host_event(self, addr, up, transport):
+        """Called by transports when a machine connects or disconnects."""
+        if up: transport.connected.add(addr)
+        else: transport.connected.discard(addr)
+        self.HostsChanged(json.dumps({"event": "host", "addr": addr, "connected": up,
+                                      "transport": transport.name}))
+        was = addr in self.connected
+        self.connected = set().union(*(t.connected for t in self.transports))
+        if addr in self.connected:
+            if not was: self._barriers_for_hosts()
+            return
+        if not was: return
+        # The machine we are controlling dropped off Bluetooth: nothing typed can reach it, so give
+        # the keyboard and trackpad back at once. Any other machine dropping changes nothing.
+        if self.typing and self.typing["addr"] == addr: self._typing_end("the machine disconnected")
+        if self.arming and self.arming["addr"] == addr: self._cancel_arming("host disconnected")
+        if self.active and self.active[1] == addr: self._release(why="host disconnected")
+        self._barriers_for_hosts()
+
+    def _report(self, rep):
+        # Never wait to hand a report on: a transport that blocked here would freeze Pangaea while
+        # it holds the keyboard and trackpad. A full queue means that machine is not taking input:
+        # drop the report and give the input back to this machine.
+        if not self.active: return
+        t = self._transport(self.active[1])
+        if not t: return
+        try: t.send(self.active[1], rep)
+        except BlockingIOError: self._stalled()
+        except OSError as e: log(f"send to {self.active[1]} ({t.name}): {e}")
+
+    def _stalled(self):
+        if self._stall_pending: return
+        self._stall_pending = True
+        aid = self.active[2]
+        log(f"{self.active[1]} is not taking input (send queue full); giving the input back")
+        def go():
+            if self.active and self.active[2] == aid: self._release(why="machine not taking input")
+            self._stall_pending = False
+            return False
+        GLib.idle_add(go, priority=GLib.PRIORITY_DEFAULT)   # not after a stream of input events
+
+    # --- portal plumbing
+    def _request(self, method, *args, cb, on_response=None):
+        self._token += 1
+        tok = f"pangaea{os.getpid()}_{self._token}"
+        sender = self.bus.get_unique_name()[1:].replace(".", "_")
+        path = f"/org/freedesktop/portal/desktop/request/{sender}/{tok}"
+        def done(response, results):
+            match.remove()
+            if on_response: on_response(int(response))
+            if response != 0: log(f"{method}: response {response}"); cb(None)
+            else: cb(results)
+        match = self.bus.add_signal_receiver(done, "Response", "org.freedesktop.portal.Request", path=path)
+        opts = next(a for a in args if isinstance(a, dict)); opts["handle_token"] = tok
+        try: getattr(self.ic, method)(*args)
+        except dbus.DBusException:
+            match.remove(); raise
+        return path, match
+
+    def _create_session(self):
+        """Opens the portal's "allow input sharing" dialog (GNOME asks again after every login:
+        the InputCapture portal has no way to remember the answer yet)."""
+        if self.session_handle or self.access == "asking": return
+        self.access = "asking"; self.StateChanged(self._state())
+        self._token += 1
+        tok = f"pangaeas{os.getpid()}_{self._token}"
+        try:
+            req = self._request("CreateSession", "", {"session_handle_token": tok,
+                          "capabilities": dbus.UInt32(CAP_KEYBOARD_PORTAL | CAP_POINTER_PORTAL)},
+                          cb=self._session_created, on_response=self._create_response)
+        except dbus.DBusException as e:
+            log(f"CreateSession failed ({e.get_dbus_name()})")
+            self.access = "error"; self.StateChanged(self._state()); return
+        # No answer means GNOME's dialog is still open, maybe behind other windows: say so once and
+        # leave it alone. (2026-12-07 to 09 a "watchdog" took this for a lost request and kept
+        # closing and reopening the dialog.)
+        self._ask_req = req
+        self._ask_timer = GLib.timeout_add_seconds(30, self._ask_remind)
+
+    def _ask_remind(self):
+        self._ask_timer = None
+        if self.access == "asking":
+            log("input sharing dialog still open after 30 s")
+            notify("Pangaea", "GNOME is asking whether Pangaea may share input. Until you allow it, the hotspots are off. "
+                              "If you can't see the dialog, choose \"Allow input sharing…\" in Pangaea's top-bar menu.")
+        return False
+
+    def _ask_done(self):
+        if getattr(self, "_ask_timer", None): GLib.source_remove(self._ask_timer)
+        self._ask_timer = self._ask_req = None
+
+    def _ask_again(self):
+        """Close an open dialog and show it anew, on top."""
+        req = getattr(self, "_ask_req", None)
+        if self.access == "asking" and req:
+            path, match = req
+            self._ask_done(); match.remove()
+            try:
+                obj = self.bus.get_object("org.freedesktop.portal.Desktop", path, introspect=False)
+                dbus.Interface(obj, "org.freedesktop.portal.Request").Close()
+            except dbus.DBusException: pass    # already gone
+            self.access = "not-requested"
+        self._create_session()
+
+    def _create_response(self, response):
+        # 0 = allowed, 1 = the user said no or closed the dialog, 2 = other failure
+        self._ask_done()
+        self.access = {0: "allowed", 1: "denied"}.get(response, "error")
+        if response == 0 and not self.conf.get("capture_allowed"):
+            self.conf["capture_allowed"] = True; self._save()
+        log(f"input sharing: {self.access}")
+        self.StateChanged(self._state())
+
+    def _session_created(self, res):
+        if not res: return
+        if self.session_handle and self.session_handle != res["session_handle"]:
+            # A second session would keep its own barriers that capture input nobody handles.
+            log(f"closing an extra portal session {res['session_handle']}")
+            self._close_session(res["session_handle"]); return
+        self.session_handle = res["session_handle"]
+        log(f"session {self.session_handle}, capabilities {int(res.get('capabilities', 0))}")
+        fd = self.ic.ConnectToEIS(self.session_handle, {})
+        self.ei.start(fd.take(), self._ei_event)
+        self._zones()
+
+    def _zones(self):
+        self._request("GetZones", self.session_handle, {}, cb=self._got_zones)
+
+    def _got_zones(self, res):
+        if not res: return
+        self.zones = [tuple(int(v) for v in z) for z in res["zones"]]   # (w, h, x, y)
+        self.zone_set = int(res["zone_set"])
+        log(f"zones {self.zones} (set {self.zone_set})")
+        for t in self.transports: t.resync()   # host events may have been missed meanwhile
+        self._set_barriers()
+
+    def _set_barriers(self):
+        if not self.zones: return
+        x0 = min(z[2] for z in self.zones); y0 = min(z[3] for z in self.zones)
+        x1 = max(z[2] + z[0] for z in self.zones); y1 = max(z[3] + z[1] for z in self.zones)
+        c = int(self.conf["corner_px"])
+        segs = {  # spot -> list of (x1, y1, x2, y2) on the bounding box of all monitors
+            "N": [(x0 + c, y0, x1 - 1 - c, y0)], "S": [(x0 + c, y1, x1 - 1 - c, y1)],
+            "W": [(x0, y0 + c, x0, y1 - 1 - c)], "E": [(x1, y0 + c, x1, y1 - 1 - c)],
+            "NW": [(x0, y0, x0 + c - 1, y0), (x0, y0, x0, y0 + c - 1)],
+            "NE": [(x1 - c, y0, x1 - 1, y0), (x1, y0, x1, y0 + c - 1)],
+            "SW": [(x0, y1, x0 + c - 1, y1), (x0, y1 - c, x0, y1 - 1)],
+            "SE": [(x1 - c, y1, x1 - 1, y1), (x1, y1 - c, x1, y1 - 1)]}
+        ret = {"N": ((x0 + x1) // 2, y0 + 2), "S": ((x0 + x1) // 2, y1 - 3),
+               "W": (x0 + 2, (y0 + y1) // 2), "E": (x1 - 3, (y0 + y1) // 2),
+               "NW": (x0 + c // 2, y0 + c // 2), "NE": (x1 - c // 2, y0 + c // 2),
+               "SW": (x0 + c // 2, y1 - c // 2), "SE": (x1 - c // 2, y1 - c // 2)}
+        if self.arming: self._cancel_arming("hotspots changed")
+        barriers, self.barriers, self.spot_points = [], {}, {}
+        for k, spot in enumerate(SPOTS):
+            self.spot_points[spot] = ret[spot]
+            addr = self.conf["hotspots"].get(spot)
+            if not addr or addr not in self.connected: continue
+            for j, seg in enumerate(segs[spot]):
+                bid = k * 10 + j + 1; self.barriers[bid] = spot
+                barriers.append(dbus.Dictionary({"barrier_id": dbus.UInt32(bid),
+                    "position": dbus.Struct([dbus.Int32(v) for v in seg], signature="iiii")}, signature="sv"))
+        self.bounds = (x0, y0, x1, y1)
+        # Mutter rejects every barrier while the session is enabled: disable, set, enable again.
+        if getattr(self, "enabled", False):
+            try: self.ic.Disable(self.session_handle, {})
+            except dbus.DBusException as e: log(f"Disable before new barriers: {e}")
+            self.enabled = False
+        try:
+            self._request("SetPointerBarriers", self.session_handle, {},
+                          dbus.Array(barriers, signature="a{sv}"), dbus.UInt32(self.zone_set),
+                          cb=self._barriers_set)
+        except dbus.DBusException as e:
+            # The capture session went stale (suspend, lock): the recovery sets them again.
+            log(f"hotspots not set now ({e.get_dbus_name()}); again when input sharing is back")
+            self._barriers_dirty = True
+
+    def _enable(self):
+        try:
+            self.ic.Enable(self.session_handle, {}); self.enabled = True
+        except dbus.DBusException as e: log(f"Enable failed: {e}")
+
+    def _barriers_set(self, res):
+        failed = [int(b) for b in (res or {}).get("failed_barriers", [])]
+        log(f"barriers {sorted(self.barriers)} failed {failed}")
+        if res is not None: self._enable()
+        self.StateChanged(self._state())
+
+    # --- capture
+    def _close_session(self, handle):
+        try:
+            obj = self.bus.get_object("org.freedesktop.portal.Desktop", handle, introspect=False)
+            dbus.Interface(obj, "org.freedesktop.portal.Session").Close()
+        except dbus.DBusException as e: log(f"closing {handle}: {e}")
+
+    def _on_activated(self, session, opts):
+        if session != self.session_handle:
+            if f"/pangaeas{os.getpid()}_" in str(session):
+                # one of ours that we no longer follow: never leave the input captured by it
+                log(f"activation on stale session {session}: releasing and closing it")
+                try: self.ic.Release(session, {"activation_id": dbus.UInt32(int(opts.get("activation_id", 0)))})
+                except dbus.DBusException as e: log(f"release on stale session: {e}")
+                self._close_session(session)
+            return
+        spot = self.barriers.get(int(opts.get("barrier_id", 0)))
+        addr = self.conf["hotspots"].get(spot) if spot else None
+        aid = int(opts.get("activation_id", 0))
+        if not addr:
+            self._release(aid, spot); return
+        t = self._transport(addr)
+        if not t:   # nothing could reach the host: never hold the input
+            log(f"not switching to {spot}: {addr} is not connected")
+            self._release(aid, spot, why="not connected"); return
+        self._disarm()
+        if addr not in t.connected: t.connect(addr)
+        dwell = int(self.conf.get("dwell_ms", 0))
+        if dwell <= 0 or time.monotonic() < self.no_dwell_until:
+            self.no_dwell_until = 0.0
+            self._commit(spot, addr, aid); return
+        # Dwell: the compositor has already handed us the input, but nothing goes to the host
+        # yet. We follow the (now hidden) pointer ourselves. It switches only if the pointer keeps
+        # pushing into the edge for dwell_ms. Resting at the edge (a pause in pushing longer than
+        # dwell_gap_ms), moving along or away from it, or a click/scroll/key gives the input back
+        # with the pointer where it would have been. Same for every hotspot.
+        pos = opts.get("cursor_position")
+        x, y = (float(pos[0]), float(pos[1])) if pos is not None else self.spot_points.get(spot, (0, 0))
+        x, y = self._clamp(x, y)
+        now = time.monotonic()
+        t0 = now
+        # Pushing hard can end one arming early (e.g. the first motion events arrive late) and the
+        # barrier fires again at once: keep the progress if it is the same hotspot moments later.
+        lc = getattr(self, "_last_cancel", None)
+        if lc and lc[0] == spot and now - lc[1] < 0.4: t0 = lc[2]
+        self.arming = {"spot": spot, "addr": addr, "aid": aid, "start": (x, y), "pos": [x, y],
+                       "t0": t0, "act": now, "last_push": now, "pushes": 0,
+                       "timer": GLib.timeout_add(20, self._dwell_tick, aid)}
+        log(f"arming {spot} (activation {aid}, at {x:.0f},{y:.0f})")
+        self.StateChanged(self._state())
+
+    def _clamp(self, x, y):
+        b = getattr(self, "bounds", None)
+        if not b: return x, y
+        return min(max(x, b[0]), b[2] - 1), min(max(y, b[1]), b[3] - 1)
+
+    def _disarm(self):
+        a, self.arming = self.arming, None
+        if a and a["timer"]: GLib.source_remove(a["timer"])
+        return a
+
+    def _dwell_tick(self, aid):
+        a = self.arming
+        if not a or a["aid"] != aid: return False
+        now = time.monotonic()
+        gap = float(self.conf.get("dwell_gap_ms", 120))
+        if not a["pushes"]: gap = max(gap, 300)    # libei's first events after activation can lag
+        if (now - a["last_push"]) * 1000 > gap:
+            a["timer"] = 0; self._cancel_arming("stopped pushing"); return False
+        if (now - a["t0"]) * 1000 >= float(self.conf.get("dwell_ms", 0)):
+            a["timer"] = 0; self._disarm()
+            self._commit(a["spot"], a["addr"], aid); return False
+        return True
+
+    def _arming_motion(self, dx, dy):
+        a = self.arming
+        nx, ny = a["pos"][0] + dx, a["pos"][1] + dy
+        cx, cy = self._clamp(nx, ny)
+        if (nx, ny) != (cx, cy):                  # motion beyond the edge = pushing
+            a["out"] = a.get("out", 0.0) + abs(nx - cx) + abs(ny - cy)
+            now = time.monotonic()
+            if not a["pushes"] and DEBUG: log(f"first push {1000 * (now - a['act']):.0f} ms after activation")
+            a["last_push"] = now; a["pushes"] += 1
+        a["pos"] = [cx, cy]
+        if not self._still_at(a["spot"], a["start"], a["pos"], a.get("out", 0.0)):
+            self._cancel_arming("moved away")
+
+    def _still_at(self, spot, start, pos, out=0.0):
+        """Is the pointer still in the hotspot it hit? Sides: within slack of the edge, and not
+        sliding along it more than it pushes into it (sliding along the top edge towards the top
+        bar cancels; a slightly diagonal push does not). Corners: touching one of the two edges
+        and inside the corner (sliding into the corner is fine). out = push beyond the edge so far."""
+        slack = float(self.conf.get("dwell_slack_px", 8))
+        pushed = out
+        x0, y0, x1, y1 = self.bounds
+        x, y = pos
+        out = {"N": y - y0, "S": y1 - 1 - y, "W": x - x0, "E": x1 - 1 - x}   # distance from each edge
+        if len(spot) == 1:
+            along = abs(x - start[0]) if spot in "NS" else abs(y - start[1])
+            return out[spot] <= slack and along <= slack + pushed
+        c = float(self.conf["corner_px"]) + slack
+        return (min(out[spot[0]], out[spot[1]]) <= slack
+                and out[spot[0]] <= c and out[spot[1]] <= c)
+
+    def _cancel_arming(self, why):
+        a = self._disarm()
+        if not a: return
+        self._last_cancel = (a["spot"], time.monotonic(), a["t0"])
+        # Put the pointer back 2 px inside the screen: exactly on the edge, the barrier would fire
+        # again on the next tiny motion (a storm of activations while sliding along the top bar).
+        x0, y0, x1, y1 = self.bounds
+        px = min(max(a["pos"][0], x0 + 2), x1 - 3); py = min(max(a["pos"][1], y0 + 2), y1 - 3)
+        opts = {"activation_id": dbus.UInt32(a["aid"]),
+                "cursor_position": dbus.Struct([dbus.Double(px), dbus.Double(py)], signature="dd")}
+        try:
+            self.ic.Release(self.session_handle, opts)
+            log(f"not switching to {a['spot']} ({why}, activation {a['aid']})")
+        except dbus.DBusException as e:
+            log(f"Release after dwell failed ({e}); disabling and re-enabling the capture session")
+            try: self.ic.Disable(self.session_handle, {})
+            except dbus.DBusException as e2: log(f"Disable failed too: {e2}")
+            GLib.timeout_add(300, lambda: (self._enable(), False)[1])
+        self.StateChanged(self._state())
+        self._after_capture()
+
+    def _commit(self, spot, addr, aid):
+        self.active = (spot, addr, aid)
+        self._tap = None; self._shk = None
+        try: self._unlock_ok = Secret.password_lookup_sync(UNLOCK_SCHEMA, {"host": addr}, None) is not None
+        except GLib.Error: self._unlock_ok = False
+        if addr not in self.connected:
+            # connecting was started at activation; hand the input back if the host never answers
+            def check():
+                if self.active and self.active[2] == aid and addr not in self.connected:
+                    self._release(why="host not reachable")
+                return False
+            GLib.timeout_add_seconds(5, check)
+        self.pressed, self.mods, self.buttons, self.acc, self.held = [], 0, 0, [0.0] * 4, set()
+        self._keyd("raw")
+        log(f"captured -> {spot} {addr} (activation {aid})")
+        t = int(os.environ.get("PANGAEA_SAFETY_RELEASE", "0"))   # testing: give input back after t s
+        if t: GLib.timeout_add_seconds(t, self._safety, aid)
+        self.StateChanged(self._state())
+
+    def _safety(self, aid):
+        log(f"safety timer for activation {aid}; active {self.active}")
+        if self.active and self.active[2] == aid:
+            try: self._release(why="safety timeout")
+            except Exception as e: log(f"safety release failed: {e!r}")
+        return False
+
+    def _on_deactivated(self, session, opts):
+        if session != self.session_handle: return
+        aid = int(opts.get("activation_id", -1))
+        log(f"deactivated (activation {aid}, current {self.active[2] if self.active else None})")
+        if self.arming and aid in (-1, self.arming["aid"]): self._disarm()
+        if self.active and aid not in (-1, self.active[2]): return   # late signal for an older capture
+        if self.active:
+            self._all_up()
+            self._keyd("reset")
+        self.active = None; self.StateChanged(self._state())
+        self._after_capture()
+
+    def _on_disabled(self, session, opts):
+        if session != self.session_handle: return
+        log("capture disabled by the compositor; re-enabling"); self.active = None; self._disarm()
+        GLib.timeout_add_seconds(1, lambda: (self._zones(), False)[1])
+
+    # --- GNOME cuts the libei connection when the screen locks (suspend locks it too): let go
+    # cleanly, wait for the unlock, then reconnect to the same portal session if it still lives;
+    # otherwise start a new one (which shows the permission dialog again).
+    def _eis_lost(self):
+        self.ei.stop()
+        if self.arming: self._disarm()
+        if self.active:
+            self._all_up(); self._keyd("reset"); log(f"capture to {self.active[0]} ended (EIS lost)")
+        self.active = None; self.enabled = False
+        self.StateChanged(self._state())
+        if not getattr(self, "_ss_watch", None):
+            self._ss_watch = self.bus.add_signal_receiver(self._screensaver, "ActiveChanged",
+                                                          "org.gnome.ScreenSaver")
+        GLib.timeout_add_seconds(1, lambda: (self._recover(), False)[1])
+
+    def _screen_locked(self):
+        try:
+            ss = self.bus.get_object("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", introspect=False)
+            return bool(dbus.Interface(ss, "org.gnome.ScreenSaver").GetActive())
+        except dbus.DBusException: return False
+
+    def _screensaver(self, active):
+        if not active and not self.ei.ctx and self.session_handle is not None:
+            GLib.timeout_add(500, lambda: (self._recover(), False)[1])
+
+    def _recover(self):
+        # The unlock signal, the retry timer and ZonesChanged can all land here: one recovery only.
+        if self.ei.ctx or self.access == "asking": return
+        if self._screen_locked(): log("screen locked: reconnecting after unlock"); return
+        if self.session_handle:
+            try:
+                fd = self.ic.ConnectToEIS(self.session_handle, {})
+                self.ei.start(fd.take(), self._ei_event)
+                log("reconnected to EIS on the same session"); self._zones(); return
+            except (dbus.DBusException, OSError) as e:
+                log(f"session gone ({e}); starting a new one")
+                self._close_session(self.session_handle)
+        self.session_handle, self.barriers = None, {}
+        self.access = "not-requested"
+        self._create_session()
+
+    def _on_zones_changed(self, session, opts):
+        if session == self.session_handle: self._zones()
+
+    def _after_capture(self):
+        """Apply barrier changes (and a BLE refresh) that waited for the capture to end."""
+        self.le.after_capture()
+        if getattr(self, "_barriers_dirty", False):
+            GLib.timeout_add(300, lambda: (self._barriers_for_hosts(), False)[1])
+
+    def _release(self, aid=None, spot=None, why="request"):
+        spot = spot or (self.active[0] if self.active else None)
+        self.last_release = {"why": why, "host": self.active[1] if self.active else None}
+        self._keyd("reset")
+        if aid is None: aid = self.active[2] if self.active else 0
+        if self.active: self._all_up()
+        self.active = None
+        opts = {"activation_id": dbus.UInt32(aid)}
+        if spot in self.spot_points:
+            x, y = self.spot_points[spot]
+            opts["cursor_position"] = dbus.Struct([dbus.Double(x), dbus.Double(y)], signature="dd")
+        try:
+            self.ic.Release(self.session_handle, opts)
+            log(f"released from {spot} ({why}, activation {aid})")
+        except dbus.DBusException as e:
+            log(f"Release failed ({e}); disabling and re-enabling the capture session")
+            try: self.ic.Disable(self.session_handle, {})
+            except dbus.DBusException as e2: log(f"Disable failed too: {e2}")
+            GLib.timeout_add(300, lambda: (self._enable(), False)[1])
+        self.StateChanged(self._state())
+        self._after_capture()
+
+    def _all_up(self):
+        self.pressed, self.mods, self.buttons = [], 0, 0
+        self._report(bytes([1]) + bytes(8)); self._report(bytes([2]) + bytes(7)); self._report(bytes([3, 0, 0]))
+
+    def _ei_event(self, e, t):
+        ei = self.ei
+        if t == EI_EVENT_SEAT_ADDED:
+            ei.bind(ctypes.c_void_p(ei.event_get_seat(e)), ctypes.c_int(CAP_POINTER), ctypes.c_int(CAP_KEYBOARD),
+                    ctypes.c_int(CAP_SCROLL), ctypes.c_int(CAP_BUTTON), None)
+        elif t == EI_EVENT_DISCONNECT:
+            log("EIS disconnected"); GLib.idle_add(lambda: (self._eis_lost(), False)[1]); return
+        if self.arming:
+            if t == EI_EVENT_POINTER_MOTION:
+                self._arming_motion(self._delta(ei.event_pointer_get_dx(e)), self._delta(ei.event_pointer_get_dy(e)))
+            elif t in (EI_EVENT_BUTTON, EI_EVENT_KEYBOARD_KEY, EI_EVENT_SCROLL_DISCRETE, EI_EVENT_SCROLL_DELTA):
+                self._cancel_arming("button or key")
+            return
+        if not self.active: return
+        if t == EI_EVENT_POINTER_MOTION:
+            k = self.display_scale * float(self.conf.get("pointer_speed", 1.0))
+            dx = self._delta(ei.event_pointer_get_dx(e))
+            self.acc[0] += dx * k; self.acc[1] += self._delta(ei.event_pointer_get_dy(e)) * k
+            if self.conf.get("shake_escape", True) and self._shake(dx): return
+        elif t == EI_EVENT_BUTTON and ei.event_button_get_button(e) == BTN_MIDDLE \
+                and getattr(self, "_unlock_ok", False):
+            self._middle(ei.event_button_get_is_press(e))
+        elif t == EI_EVENT_BUTTON:
+            bit = BUTTONS.get(ei.event_button_get_button(e), 0)
+            self.buttons = self.buttons | bit if ei.event_button_get_is_press(e) else self.buttons & ~bit
+            self._mouse(0, 0, 0, 0)
+        elif t == EI_EVENT_SCROLL_DISCRETE:
+            self._mouse(0, 0, -round(ei.event_scroll_get_discrete_dy(e) / 120),
+                        round(ei.event_scroll_get_discrete_dx(e) / 120))
+        elif t == EI_EVENT_SCROLL_DELTA:
+            step = float(self.conf["scroll_px_per_step"])
+            self.acc[2] += self._delta(ei.event_scroll_get_dy(e)) / step
+            self.acc[3] += self._delta(ei.event_scroll_get_dx(e)) / step
+        elif t in (EI_EVENT_SCROLL_STOP, EI_EVENT_SCROLL_CANCEL):
+            self.acc[2] = self.acc[3] = 0.0
+        elif t == EI_EVENT_KEYBOARD_KEY:
+            self._key(ei.event_keyboard_get_key(e), ei.event_keyboard_get_key_is_press(e))
+        elif t == EI_EVENT_FRAME:
+            dx, dy = int(self.acc[0]), int(self.acc[1]); sy, sx = int(self.acc[2]), int(self.acc[3])
+            if dx or dy or sy or sx:
+                self.acc[0] -= dx; self.acc[1] -= dy; self.acc[2] -= sy; self.acc[3] -= sx
+                self._mouse(dx, dy, -sy, sx)
+
+    # --- mouse escape: shake the pointer left-right. A shake = SHAKE_TURNS direction changes within
+    # SHAKE_WINDOW_S, each stroke at least SHAKE_STROKE_PX (logical px) and quick. Ordinary pointing
+    # and jitter stay below that. The Mac still sees the wiggle (macOS enlarges its pointer).
+    SHAKE_TURNS, SHAKE_WINDOW_S, SHAKE_STROKE_PX, SHAKE_STROKE_S = 4, 1.0, 40.0, 0.35
+
+    def _shake(self, dx):
+        if not dx: return False
+        now = time.monotonic()
+        st = getattr(self, "_shk", None)
+        sign = 1 if dx > 0 else -1
+        if not st or now - st["t0"] > self.SHAKE_STROKE_S and st["dir"] == sign:
+            st = self._shk = {"dir": sign, "len": 0.0, "t0": now, "turns": []}
+        if sign == st["dir"]:
+            st["len"] += abs(dx); return False
+        # direction changed: the stroke that just ended counts if long and quick enough
+        if st["len"] >= self.SHAKE_STROKE_PX and now - st["t0"] <= self.SHAKE_STROKE_S:
+            st["turns"] = [t for t in st["turns"] if now - t <= self.SHAKE_WINDOW_S] + [now]
+        else:
+            st["turns"] = []
+        st.update(dir=sign, len=abs(dx), t0=now)
+        if len(st["turns"]) >= self.SHAKE_TURNS:
+            self._shk = None
+            self._release(why="shake"); return True
+        return False
+
+    # --- unlock: a double 3-finger tap types the machine's password + Enter. A single tap is still
+    # a middle click, sent DOUBLE_TAP_S later (that is how long we wait for the second tap).
+    def _middle(self, press):
+        if not press: return                      # releases are replayed with the click itself
+        now, aid = time.monotonic(), self.active[2]
+        if self._tap and now - self._tap[0] < DOUBLE_TAP_S:
+            GLib.source_remove(self._tap[1]); self._tap = None
+            self._type_unlock(); return
+        def single():
+            self._tap = None
+            if self.active and self.active[2] == aid:
+                self.buttons |= 4; self._mouse(0, 0, 0, 0); self.buttons &= ~4; self._mouse(0, 0, 0, 0)
+            return False
+        self._tap = (now, GLib.timeout_add(int(DOUBLE_TAP_S * 1000), single))
+
+    def _type_unlock(self):
+        spot, addr, aid = self.active
+        try: pw = Secret.password_lookup_sync(UNLOCK_SCHEMA, {"host": addr}, None)
+        except GLib.Error: pw = None
+        name = self.le.name_of(addr)
+        if not pw: notify("Pangaea", f"No unlock password stored for {name}."); return
+        keys = [ASCII_HID.get(ch) for ch in pw]
+        pw = None
+        if None in keys:
+            notify("Pangaea", f"The password for {name} has a character Pangaea can't type yet (US layout, ASCII only).")
+            return
+        self._all_up()
+        self._type_keys(addr, keys + [(40, False)], wake=True, aid=aid)   # 40 = Enter
+        keys = None
+        log(f"typed the unlock password on {name}")           # never the password itself
+        notify("Pangaea", f"Typed the unlock password on {name}.")
+
+    def _type_keys(self, addr, keys, wake=False, aid=None, job=None):
+        """Type [(usage, shift)] on a host, one report every 25 ms. wake: tap Shift alone first and
+        pause (macOS's lock screen drops the first key it gets). aid: stop if that capture ends.
+        job: the self.typing entry this belongs to; stop once it is no longer the current one."""
+        steps = ([bytes([1, 0x02, 0, 0, 0, 0, 0, 0, 0]), bytes([1, 0, 0, 0, 0, 0, 0, 0, 0])] + [None] * 24) if wake else []
+        # Key-down and key-up back to back (one step), so they travel in the same BLE connection
+        # event: hosts that let the link skip events (peripheral latency) would otherwise get
+        # the key-up late and auto-repeat it (macOS repeats punctuation keys, not letters).
+        for usage, shift in keys:
+            steps.append((bytes([1, 0x02 if shift else 0, 0, usage, 0, 0, 0, 0, 0]),
+                          bytes([1, 0, 0, 0, 0, 0, 0, 0, 0])))
+            steps.append(None)
+        def send(r):
+            t = self._transport(addr)
+            try:
+                if t: t.send(addr, r)
+            except OSError: pass
+        def step():
+            if aid is not None and not (self.active and self.active[2] == aid): steps.clear()
+            if job is not None and self.typing is not job: steps.clear()
+            if not steps: return False
+            r = steps.pop(0)
+            if isinstance(r, tuple):
+                for x in r: send(x)
+            elif r is not None: send(r)                      # None = pause (25 ms)
+            if not steps and job is not None: self._typing_end()
+            return bool(steps)
+        GLib.timeout_add(25, step)
+
+    # --- typing a text (the clipboard) on a host; the text itself is never logged
+    typing = None                                # {"addr"} while a text is being typed
+    def _typing_end(self, why=None):
+        job, self.typing = self.typing, None
+        if not job: return
+        log(f"typing a text on {job['addr']}: {why or 'done'}")
+        if why: notify("Pangaea", f"Stopped typing the clipboard: {why}.")
+        self.StateChanged(self._state())
+
+    # One motion or scroll event moves a few hundred logical px at most. On 2026-12-14 GNOME handed
+    # Pangaea a motion of -6e17 px; split into int16-sized reports that meant ~1e13 reports, so
+    # Pangaea spun at 100 % CPU with the input captured. Such values are dropped, not sent.
+    MAX_EVENT_DELTA = 4000.0
+
+    def _delta(self, v):
+        if math.isfinite(v) and abs(v) <= self.MAX_EVENT_DELTA: return v
+        now = time.monotonic()
+        if now - getattr(self, "_bad_delta_logged", 0.0) > 10:
+            self._bad_delta_logged = now; log(f"ignoring an impossible motion/scroll value from GNOME: {v!r}")
+        return 0.0
+
+    def _mouse(self, dx, dy, wheel, pan):
+        clamp = lambda v, m: max(-m, min(m, v))
+        dx, dy = clamp(dx, 4 * 32767), clamp(dy, 4 * 32767)   # never more than a few reports
+        if self.conf.get("reverse_scroll"): wheel, pan = -wheel, -pan
+        while True:   # split big moves into int16-sized reports
+            px, py = clamp(dx, 32767), clamp(dy, 32767)
+            self._report(bytes([2, self.buttons]) + px.to_bytes(2, "little", signed=True)
+                         + py.to_bytes(2, "little", signed=True)
+                         + clamp(wheel, 127).to_bytes(1, "little", signed=True)
+                         + clamp(pan, 127).to_bytes(1, "little", signed=True))
+            dx -= px; dy -= py; wheel = pan = 0
+            if not (dx or dy): break
+
+    def _key(self, code, press):
+        # Keys pressed by hand would mix into the text being typed there.
+        if press and self.typing and self.active and self.typing["addr"] == self.active[1]:
+            self._typing_end("a key was pressed")
+        if press: self.held.add(code)
+        else: self.held.discard(code)
+        esc = [EV.get(n, 0) for n in self.conf["escape"]]
+        if press and esc and code == esc[-1] and (
+                all(m in self.held for m in esc[:-1])
+                # keyd may be mid-switch and report Alt as Ctrl etc.: Esc + any 2 modifier keys
+                or len(self.held & {29, 97, 56, 100, 125, 126}) >= 2):
+            self._release(why="escape keys"); return
+        mods = ((MODS_MAC_RCTRL_OPTION if self.conf.get("right_ctrl_as_option") else MODS_MAC)
+                if self.conf.get("mac_modifiers", True) else MODS)
+        if code in CONSUMER:
+            self._report(bytes([3]) + (CONSUMER[code] if press else 0).to_bytes(2, "little")); return
+        if code in mods:
+            self.mods = self.mods | mods[code] if press else self.mods & ~mods[code]
+        else:
+            if press and code not in self.pressed: self.pressed.append(code)
+            if not press and code in self.pressed: self.pressed.remove(code)
+        keys = [KEYMAP[c] for c in self.pressed if c in KEYMAP][-6:]
+        self._report(bytes([1, self.mods, 0]) + bytes(keys + [0] * (6 - len(keys))))
+
+    def _state(self):
+        return json.dumps({"active": self.active[0] if self.active else None,
+                           "arming": self.arming["spot"] if self.arming else None,
+                           "dwell_ms": int(self.conf.get("dwell_ms", 0)),
+                           "cue_ms": int(self.conf.get("cue_ms", 700)),
+                           "access": self.access,
+                           "typing": self.typing["addr"] if self.typing else None,
+                           "last_release": self.last_release,
+                           "connected": sorted(self.connected),
+                           "host": self.active[1] if self.active else None,
+                           "hotspots": self.conf["hotspots"], "spot_points": self.spot_points,
+                           "bounds": getattr(self, "bounds", None), "corner_px": self.conf["corner_px"],
+                           "escape": self.conf["escape"], "ready": bool(self.barriers or self.session_handle)})
+
+    # --- D-Bus API
+    @dbus.service.method(IFACE, in_signature="", out_signature="s")
+    def GetState(self): return self._state()
+
+    @dbus.service.method(IFACE, in_signature="", out_signature="s")
+    def GetConfig(self): return json.dumps(self.conf)
+
+    @dbus.service.method(IFACE, in_signature="s", out_signature="")
+    def SetConfig(self, js):
+        new = json.loads(js)
+        for k in DEFAULT_CONF:
+            if k in new and k != "capture_allowed": self.conf[k] = new[k]   # that one only via the portal
+        self._save(); self._set_barriers()
+
+    @dbus.service.method(IFACE, in_signature="", out_signature="s")
+    def ListHosts(self):
+        hosts = {}
+        for t in self.transports:
+            try:
+                for h in t.hosts():
+                    if h["addr"] not in hosts or h.get("connected"): hosts[h["addr"]] = dict(h, transport=t.name)
+            except Exception as e: log(f"ListHosts ({t.name}): {e!r}")
+        return json.dumps(sorted(hosts.values(), key=lambda h: h["addr"]))
+
+    @dbus.service.method(IFACE, in_signature="u", out_signature="s")
+    def Pair(self, seconds):
+        for t in self.transports:
+            try: t.pair(int(seconds))
+            except Exception as e: log(f"Pair ({t.name}): {e!r}")
+        return json.dumps({"ok": True})
+
+    @dbus.service.method(IFACE, in_signature="", out_signature="")
+    def RequestAccess(self):
+        """Show the portal's input-sharing dialog now (the setup's Allow button)."""
+        self._ask_again()
+
+    @dbus.service.method(IFACE, in_signature="ss", out_signature="s")
+    def TypeText(self, addr, text):
+        """Type a text on a connected host (US layout; line breaks become Enter). Returns JSON:
+        {"ok": true} or {"error": ...}. Nothing is typed unless all of it can be."""
+        keys, bad = text_keys(str(text))
+        err = None
+        if addr not in self.connected: err = "that machine is not connected"
+        elif self.typing: err = "still typing the previous text"
+        elif not keys: err = "there is no text in it"
+        elif len(keys) > TYPE_MAX: err = f"it is too long ({len(keys)} characters, at most {TYPE_MAX})"
+        elif bad: err = "it has characters Pangaea can't type (US layout): " + " ".join(
+            ch if ch.isprintable() else f"U+{ord(ch):04X}" for ch in bad[:10])
+        if err: return json.dumps({"error": err})
+        self.typing = job = {"addr": str(addr)}
+        log(f"typing a text on {addr} ({len(keys)} characters)")
+        self.StateChanged(self._state())
+        self._type_keys(str(addr), keys, wake=True, job=job)
+        return json.dumps({"ok": True})
+
+    @dbus.service.method(IFACE, in_signature="", out_signature="")
+    def StopTyping(self): self._typing_end("stopped from the menu")
+
+    @dbus.service.method(IFACE, in_signature="", out_signature="")
+    def SkipDwell(self):
+        """The next activation within 2 s switches at once (keyboard shortcuts)."""
+        self.no_dwell_until = time.monotonic() + 2.0
+
+    @dbus.service.method(IFACE, in_signature="", out_signature="")
+    def Release(self):
+        if self.arming: self._cancel_arming("release request")
+        if self.active: self._release()
+
+    @dbus.service.signal(IFACE, signature="s")
+    def StateChanged(self, state): pass
+
+    @dbus.service.signal(IFACE, signature="s")
+    def HostsChanged(self, event): pass
+
+CAP_KEYBOARD_PORTAL, CAP_POINTER_PORTAL = 1, 2
+
+if __name__ == "__main__":
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    for attempt in range(30):          # at login the portal may not be up yet
+        try:
+            session = Session(bus); break
+        except dbus.DBusException as e:
+            log(f"portal not ready ({e.get_dbus_name()}), retrying"); time.sleep(2)
+    else:
+        sys.exit("xdg-desktop-portal never came up")
+    loop = GLib.MainLoop()
+    def shutdown():
+        # Stopped (update, logout, restart) possibly while another machine has the input: let go
+        # cleanly, so no key stays held on the host and keyd is back to normal here.
+        if session.arming: session._cancel_arming("stopping")
+        if session.active:
+            try: session._release(why="service stopping")
+            except Exception as e: log(f"release on stop failed: {e!r}")
+        log("stopping"); GLib.timeout_add(200, lambda: (loop.quit(), False)[1]); return False
+    import signal
+    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, shutdown)
+    GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, shutdown)
+    loop.run()

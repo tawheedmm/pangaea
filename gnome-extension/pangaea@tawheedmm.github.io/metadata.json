@@ -1,0 +1,9 @@
+{
+  "uuid": "pangaea@tawheedmm.github.io",
+  "name": "Pangaea",
+  "description": "Use this computer's keyboard and trackpad on other computers, tablets and phones over Bluetooth: push the pointer into a screen edge or corner to switch. Needs the Pangaea service (pangaea-session), installed separately.",
+  "shell-version": ["50"],
+  "settings-schema": "org.gnome.shell.extensions.pangaea",
+  "url": "https://github.com/tawheedmm/pangaea",
+  "version": 1
+}

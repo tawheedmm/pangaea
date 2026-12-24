@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Pangaea
+GenericName=Shared keyboard and trackpad
+Comment=Use this computer's keyboard and trackpad on your other devices over Bluetooth
+Icon=io.github.tawheedmm.Pangaea
+Exec=pangaea-session
+Terminal=false
+NoDisplay=true
+Categories=Utility;
+Keywords=keyboard;mouse;trackpad;bluetooth;kvm;continuity;

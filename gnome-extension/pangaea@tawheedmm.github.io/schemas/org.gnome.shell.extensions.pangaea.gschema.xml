@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.pangaea" path="/org/gnome/shell/extensions/pangaea/">
+    <key name="switch-n" type="as"><default><![CDATA[['<Super><Alt>Up']]]></default><summary>Switch to the top (N) host</summary></key>
+    <key name="switch-ne" type="as"><default><![CDATA[['<Super><Alt>9']]]></default><summary>Switch to the top-right (NE) host</summary></key>
+    <key name="switch-e" type="as"><default><![CDATA[['<Super><Alt>Right']]]></default><summary>Switch to the right (E) host</summary></key>
+    <key name="switch-se" type="as"><default><![CDATA[['<Super><Alt>3']]]></default><summary>Switch to the bottom-right (SE) host</summary></key>
+    <key name="switch-s" type="as"><default><![CDATA[['<Super><Alt>Down']]]></default><summary>Switch to the bottom (S) host</summary></key>
+    <key name="switch-sw" type="as"><default><![CDATA[['<Super><Alt>1']]]></default><summary>Switch to the bottom-left (SW) host</summary></key>
+    <key name="switch-w" type="as"><default><![CDATA[['<Super><Alt>Left']]]></default><summary>Switch to the left (W) host</summary></key>
+    <key name="switch-nw" type="as"><default><![CDATA[['<Super><Alt>7']]]></default><summary>Switch to the top-left (NW) host</summary></key>
+  </schema>
+</schemalist>
