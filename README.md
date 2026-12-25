@@ -37,8 +37,8 @@ keyboard, so keyd's remaps don't reach it.
 ## Set up
 1. Click the keyboard icon in the top bar, then **Allow input sharing…**, and approve GNOME's
    dialog. Until you do, the icon is amber and the hotspots are off.
-2. **Pair a new machine** (same menu). For 2 minutes this computer shows up as "Pangaea" in other
-   machines' Bluetooth settings. Connect to it there and confirm the code, which Pangaea shows in a
+2. **Pair a new machine** (same menu). For 2 minutes this computer shows up under its own name (its
+   host name) in other machines' Bluetooth settings. Connect to it there and confirm the code, which Pangaea shows in a
    notification.
 3. Open **Hotspot settings** and choose which machine each edge or corner controls.
 
@@ -62,7 +62,7 @@ keyboard, so keyd's remaps don't reach it.
 ```
 ./uninstall.sh
 ```
-Then remove "Pangaea" from the other machines' Bluetooth settings, and those machines from this
+Then remove this computer from the other machines' Bluetooth settings, and those machines from this
 computer's.
 
 ## Troubleshooting
