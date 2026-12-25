@@ -42,6 +42,8 @@ DEFAULT_CONF = {
     "pointer_speed": 1.0,      # multiplier on top of the display scale (libei motion is in logical px)
     "mac_modifiers": True,     # Alt -> Command, Windows key -> Option (Mac key positions)
     "right_ctrl_as_option": False,  # with mac_modifiers: right Ctrl sends Option instead of Control
+    "menu_as_option": False,   # with mac_modifiers: the Menu key (and Copilot key, with keyd) too
+    "bluetooth_le": True,      # built-in transport; off = only transport plugins
     "scroll_px_per_step": 12,  # touchpad smooth scroll: logical px per wheel step
     "reverse_scroll": False,   # flip scroll direction (both axes) on the other machines
     "capture_allowed": None,   # the user has allowed input sharing once: ask the portal at login
@@ -74,7 +76,11 @@ _ev()
 MODS = {29: 0x01, 42: 0x02, 56: 0x04, 125: 0x08, 97: 0x10, 54: 0x20, 100: 0x40, 126: 0x80}
 # Mac key positions on a PC keyboard: Alt (next to space) is Command, the Windows key is Option.
 MODS_MAC = {29: 0x01, 42: 0x02, 56: 0x08, 125: 0x04, 97: 0x10, 54: 0x20, 100: 0x80, 126: 0x40}
-MODS_MAC_RCTRL_OPTION = {**MODS_MAC, 97: 0x40}
+def modifiers(conf):
+    """evdev code -> HID modifier bit, for these settings."""
+    if not conf.get("mac_modifiers", True): return MODS
+    return {**MODS_MAC, **({97: 0x40} if conf.get("right_ctrl_as_option") else {}),
+            **({127: 0x40} if conf.get("menu_as_option") else {})}
 KEYMAP = {}
 def _keymap():
     rows = [(16, "qwertyuiop"), (30, "asdfghjkl"), (44, "zxcvbnm")]
@@ -551,7 +557,6 @@ class LeTransport:
     def resync(self): pass
     def pair(self, seconds): self.ble.pair(int(seconds))
     def keyd(self, mode): return False
-    def name_of(self, addr): return self.ble.name(addr)
 
     def hosts(self):
         try:
@@ -626,7 +631,7 @@ class Session(dbus.service.Object):
         self.acc = [0.0, 0.0, 0.0, 0.0]      # fractional x, y, scroll y, scroll x
         self.ei = Ei()
         self.connected = set()               # host addresses with a live HID connection (any transport)
-        self.transports = []                 # LeTransport first, then plugins
+        self.le, self.transports = None, []  # LeTransport (unless off) first, then plugins
         self.last_release = None             # {"why", "host"} of the last release, for the extension
         self.keyd = None                     # None = unknown, False = not installed/running
         self.display_scale = 1.0
@@ -645,8 +650,9 @@ class Session(dbus.service.Object):
         else: log("input sharing not allowed yet: waiting for Allow in the settings or menu")
         # Last: once BlueZ knows our GATT objects it calls into them. If anything above failed
         # (portal not up yet at login: the caller retries), no half-built session may own them.
-        self.le = LeTransport(self, self.bus_system)
-        self.transports = [self.le] + load_transport_plugins(self)
+        self.le = LeTransport(self, self.bus_system) if self.conf.get("bluetooth_le", True) else None
+        if not self.le: log("Bluetooth LE is off (bluetooth_le in the config)")
+        self.transports = ([self.le] if self.le else []) + load_transport_plugins(self)
         for t in self.transports: t.start()
 
     def _register_app_id(self):
@@ -716,6 +722,8 @@ class Session(dbus.service.Object):
         args = ["reset"] if mode != "raw" else [
             f"{k} = {k}" for k in ("leftalt", "rightalt", "leftmeta", "rightmeta",
                                      "leftcontrol", "rightcontrol", "capslock")]
+        if mode == "raw" and self.conf.get("menu_as_option"):
+            args.append("leftshift+leftmeta+f23 = compose")   # what a Copilot key sends -> Menu key
         try:
             r = subprocess.run([exe, "bind", *args], stdin=subprocess.DEVNULL, capture_output=True,
                                text=True, timeout=3)
@@ -740,6 +748,9 @@ class Session(dbus.service.Object):
         """The transport serving addr: one it is connected on, else one that can connect to it."""
         return (next((t for t in self.transports if addr in t.connected), None)
                 or next((t for t in self.transports if t.reaches(addr)), None))
+
+    def _name(self, addr):
+        return next((h["name"] for t in self.transports for h in t.hosts() if h["addr"] == addr), addr)
 
     def host_event(self, addr, up, transport):
         """Called by transports when a machine connects or disconnects."""
@@ -1143,7 +1154,7 @@ class Session(dbus.service.Object):
 
     def _after_capture(self):
         """Apply barrier changes (and a BLE refresh) that waited for the capture to end."""
-        self.le.after_capture()
+        if self.le: self.le.after_capture()
         if getattr(self, "_barriers_dirty", False):
             GLib.timeout_add(300, lambda: (self._barriers_for_hosts(), False)[1])
 
@@ -1260,7 +1271,7 @@ class Session(dbus.service.Object):
         spot, addr, aid = self.active
         try: pw = Secret.password_lookup_sync(UNLOCK_SCHEMA, {"host": addr}, None)
         except GLib.Error: pw = None
-        name = self.le.name_of(addr)
+        name = self._name(addr)
         if not pw: notify("Pangaea", f"No unlock password stored for {name}."); return
         keys = [ASCII_HID.get(ch) for ch in pw]
         pw = None
@@ -1348,12 +1359,14 @@ class Session(dbus.service.Object):
                 # keyd may be mid-switch and report Alt as Ctrl etc.: Esc + any 2 modifier keys
                 or len(self.held & {29, 97, 56, 100, 125, 126}) >= 2):
             self._release(why="escape keys"); return
-        mods = ((MODS_MAC_RCTRL_OPTION if self.conf.get("right_ctrl_as_option") else MODS_MAC)
-                if self.conf.get("mac_modifiers", True) else MODS)
+        mods = modifiers(self.conf)
         if code in CONSUMER:
             self._report(bytes([3]) + (CONSUMER[code] if press else 0).to_bytes(2, "little")); return
         if code in mods:
-            self.mods = self.mods | mods[code] if press else self.mods & ~mods[code]
+            bit = mods[code]
+            # Two keys can share a bit (right Win and Menu): keep it while the other is held.
+            if press or not any(mods.get(c) == bit for c in self.held):
+                self.mods = self.mods | bit if press else self.mods & ~bit
         else:
             if press and code not in self.pressed: self.pressed.append(code)
             if not press and code in self.pressed: self.pressed.remove(code)

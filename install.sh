@@ -1,6 +1,7 @@
 #!/bin/bash
 # Installs Pangaea for the current user (no root needed): pangaea-session as a user service and
-# the GNOME Shell extension. Run it again to update.
+# the GNOME Shell extension. Run it again to update. --no-start: install only; Pangaea starts at the
+# next login.
 set -euo pipefail
 cd "$(dirname "$0")"
 EXT=pangaea@tawheedmm.github.io
@@ -22,6 +23,7 @@ mkdir -p "$D" && cp -r gnome-extension/$EXT/. "$D/"
 glib-compile-schemas "$D/schemas"
 systemctl --user daemon-reload
 systemctl --user enable pangaea-session
+if [ "${1:-}" = --no-start ]; then echo "Installed; starts at the next login."; exit 0; fi
 systemctl --user restart pangaea-session
 gnome-extensions enable $EXT 2>/dev/null \
     || echo "Log out and back in once, then run: gnome-extensions enable $EXT"

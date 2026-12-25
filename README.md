@@ -58,6 +58,10 @@ keyboard, so keyd's remaps don't reach it.
   quick 3-finger taps type the password and press Enter. Pangaea can't see the other screen, so it
   types wherever that machine's focus is: use it only at its password prompt.
 
+More options are in `~/.config/pangaea/config.json`; edit it while Pangaea is stopped
+(`systemctl --user stop pangaea-session`). With Mac keys on, `right_ctrl_as_option` and
+`menu_as_option` make those keys send Option.
+
 ## Uninstall
 ```
 ./uninstall.sh
