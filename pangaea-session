@@ -1385,7 +1385,8 @@ class Session(dbus.service.Object):
                            "host": self.active[1] if self.active else None,
                            "hotspots": self.conf["hotspots"], "spot_points": self.spot_points,
                            "bounds": getattr(self, "bounds", None), "corner_px": self.conf["corner_px"],
-                           "escape": self.conf["escape"], "ready": bool(self.barriers or self.session_handle)})
+                           "escape": self.conf["escape"], "shake": bool(self.conf.get("shake_escape", True)),
+                           "ready": bool(self.barriers or self.session_handle)})
 
     # --- D-Bus API
     @dbus.service.method(IFACE, in_signature="", out_signature="s")

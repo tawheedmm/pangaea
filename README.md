@@ -46,9 +46,13 @@ keyboard, so keyd's remaps don't reach it.
 - **Switch:** push the pointer into a hotspot and keep pushing for half a second (the delay is
   adjustable, or off). Or press Super+Alt+an arrow key for the sides, Super+Alt+7, 9, 1 or 3 for
   the corners.
-- **Come back:** shake the pointer left and right quickly, press Ctrl+Alt+Esc, tap the on-screen
-  button, or use the top-bar menu. If the machine you control turns off or goes out of range,
+- **Come back:** shake the pointer left and right quickly, press Ctrl+Alt+Esc, double-tap the
+  on-screen dot, or use the top-bar menu. If the machine you control turns off or goes out of range,
   the keyboard and trackpad come back by themselves.
+- **The dot:** while another machine has the keyboard, a message says which one, then shrinks to a
+  small dot at the screen edge. On a touchscreen, drag it anywhere along the edges, tap it for the
+  message and its **Come back** button, or tap × to hide it until the next switch. In the top-bar
+  menu, **While using another machine** keeps the full message or hides everything instead.
 - **Type the clipboard on another machine:** top-bar menu, **Type clipboard on…**. It types where
   that machine's cursor is, about 20 characters a second, US layout.
 - **Mac keys:** by default Alt sends Command and the Windows key sends Option, matching a Mac

@@ -125,6 +125,20 @@ export default class PangaeaPrefs extends ExtensionPreferences {
             active: conf.shake_escape ?? true});
         shake.connect('notify::active', () => { conf.shake_escape = shake.active; save(); });
         tuning.add(shake);
+        const MODES = ['dot', 'full', 'hide'];
+        const back = new Adw.ComboRow({title: 'While using another machine',
+            model: Gtk.StringList.new(['Shrink to a dot', 'Keep the full message', 'Hide after a moment']),
+            selected: Math.max(0, MODES.indexOf(settings.get_string('back-button')))});
+        const backHint = () => {
+            back.subtitle = MODES[back.selected] === 'hide'
+                ? `The message still shows for a moment at each switch. After that there is nothing to tap over a fullscreen window: use ${
+                    shake.active ? 'Ctrl+Alt+Esc or shake the pointer' : 'Ctrl+Alt+Esc (shake to come back is off)'}.`
+                : 'Drag the dot or the message to move it. Ctrl+Alt+Esc always brings you back.';
+        };
+        back.connect('notify::selected', () => { settings.set_string('back-button', MODES[back.selected]); backHint(); });
+        shake.connect('notify::active', backHint);
+        backHint();
+        tuning.add(back);
         const mac = new Adw.SwitchRow({title: 'Mac modifier keys', subtitle: 'Alt sends ⌘ Command, the Windows key sends ⌥ Option',
             active: conf.mac_modifiers ?? true});
         mac.connect('notify::active', () => { conf.mac_modifiers = mac.active; save(); });

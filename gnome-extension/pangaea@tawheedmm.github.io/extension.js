@@ -1,8 +1,8 @@
 // Pangaea GNOME Shell extension: the visual side of Pangaea (the work happens in pangaea-session).
 //  - glow at a hotspot when the pointer comes near it, with the host's name
 //  - a "fly out" animation when the pointer leaves into a host and "fly in" when it comes back
-//  - while another host has the input: the edge stays lit and a touch-friendly
-//    "Back to this machine" button is shown (the touchscreen is never captured)
+//  - while another host has the input: a message with a Come back button that shrinks to a dot
+//    (back.js; the touchscreen is never captured)
 //  - top-bar menu: state, switch to a host, type the clipboard on a host, release, pair a new host
 //  - 8 shortcuts (Super+Alt+arrows for the sides, Super+Alt+7/9/1/3 for the corners)
 import GLib from 'gi://GLib';
@@ -18,6 +18,8 @@ import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {getPointerWatcher} from 'resource:///org/gnome/shell/ui/pointerWatcher.js';
 
+import {BackControl} from './back.js';
+
 const SPOTS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
 const SPOT_LABEL = {N: 'top', NE: 'top-right', E: 'right', SE: 'bottom-right',
     S: 'bottom', SW: 'bottom-left', W: 'left', NW: 'top-left'};
@@ -26,6 +28,7 @@ const SPOT_DIR = {N: [0, -1], NE: [1, -1], E: [1, 0], SE: [1, 1], S: [0, 1], SW:
 const EDGE_PX = 2;
 const DELAYS = [0, 250, 500, 750, 1000, 1500];
 const GLOW = 6;
+const BACK_MODES = [['dot', 'Shrink to a dot'], ['full', 'Keep the full message'], ['hide', 'Hide after a moment']];
 
 const IFACE = `<node><interface name="io.github.tawheedmm.Pangaea.Session">
   <method name="GetState"><arg type="s" direction="out"/></method>
@@ -50,7 +53,8 @@ export default class PangaeaExtension extends Extension {
         this._names = {};
         this._typeKey = null;
         this._glows = {};          // spot -> {strips: [St.Widget], label: St.Label}
-        this._backButton = null;
+        this._back = new BackControl(this._settings,
+            () => this._proxy?.ReleaseAsync().catch(logError), () => this._dimStrips());
         this._proxy = null;
         this._signals = [];
 
@@ -78,7 +82,10 @@ export default class PangaeaExtension extends Extension {
         this._pointerWatch = null;
         if (this._watch) Gio.bus_unwatch_name(this._watch);
         this._disconnect();
-        this._clearGlows();
+        this._resetGlows();
+        this._back.destroy();
+        this._back = null;
+        this._settings.disconnectObject(this);
         this._indicator?.destroy();
         this._indicator = null;
         this._vdev = null;
@@ -216,16 +223,6 @@ export default class PangaeaExtension extends Extension {
         this._glows = {};
     }
 
-    _clearGlows() {
-        for (const g of Object.values(this._glows)) {
-            for (const s of g.strips) s.destroy();
-            g.label.destroy();
-        }
-        this._glows = {};
-        this._backButton?.destroy();
-        this._backButton = null;
-    }
-
     // Hints stay out of the way in normal use: only when the pointer is parked right at a hotspot
     // (within EDGE_PX) for cue_ms does its glow and name fade in. Pushing into it shows the cue at
     // once (_onArming), because that is the deliberate gesture.
@@ -280,26 +277,20 @@ export default class PangaeaExtension extends Extension {
         const g = this._glow(spot);
         for (const s of g.strips) s.ease({opacity: 255, duration: 120});
         g.label.ease({opacity: 0, duration: 200});
-        const name = this._hostName(this._state.hotspots[spot]);
-        this._backButton?.destroy();
-        this._backButton = new St.Button({style_class: 'pangaea-back', reactive: true, can_focus: false,
-            label: `Using ${name}  ·  tap here or press Ctrl+Alt+Esc to come back`});
-        this._backButton.connect('clicked', () => this._proxy?.ReleaseAsync().catch(logError));
-        Main.layoutManager.addTopChrome(this._backButton);
-        const mon = Main.layoutManager.primaryMonitor;
-        const place = () => {
-            const [dx, dy] = SPOT_DIR[spot];
-            const bx = mon.x + (mon.width - this._backButton.width) / 2 + dx * mon.width * 0.25;
-            const by = mon.y + (dy > 0 ? mon.height * 0.12 : mon.height * 0.82 - this._backButton.height);
-            this._backButton.set_position(Math.round(bx), Math.round(by));
-        };
-        this._backButton.connect('notify::width', place);
-        place();
+        this._back.show(this._hostName(this._state.host ?? this._state.hotspots[spot]), this._state.escape,
+            this._state.shake ?? true);
+    }
+
+    // The lit edge explains the switch; once the message shrinks, the dot carries the status.
+    _dimStrips() {
+        if (this._settings.get_string('back-button') === 'full') return;
+        const g = this._glows[this._state?.active];
+        if (g) for (const s of g.strips) s.ease({opacity: 0, duration: 400});
     }
 
     _onReleased(spot) {
-        this._backButton?.destroy();
-        this._backButton = null;
+        const why = this._state?.last_release?.why;
+        this._back?.hide(!!this._state && why !== 'host disconnected' && why !== 'host not reachable');
         const g = this._glows[spot];
         if (g) for (const s of g.strips) s.ease({opacity: 0, duration: 400});
         this._flyer(spot, false);
@@ -369,6 +360,14 @@ export default class PangaeaExtension extends Extension {
                 () => this._setDelay(ms));
             item._pangaeaMs = ms;
         }
+        this._backMenu = new PopupMenu.PopupSubMenuMenuItem('While using another machine');
+        this._indicator.menu.addMenuItem(this._backMenu);
+        const backItems = BACK_MODES.map(([mode, label]) => [mode,
+            this._backMenu.menu.addAction(label, () => this._settings.set_string('back-button', mode))]);
+        const mark = () => backItems.forEach(([mode, item]) => item.setOrnament(
+            this._settings.get_string('back-button') === mode ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE));
+        this._settings.connectObject('changed::back-button', mark, this);
+        mark();
         this._indicator.menu.addAction('Hotspot settings…', () => this.openPreferences());
     }
 
